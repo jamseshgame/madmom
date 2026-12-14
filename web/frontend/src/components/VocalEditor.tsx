@@ -512,7 +512,8 @@ export default function VocalEditor() {
     )
   }
 
-  const audioUrl = `/api/tracks/${trackId}/stems/${audioSource}`
+  // preview=1: seek-accurate Opus copy (see BeatmapEditor audioSrc).
+  const audioUrl = `/api/tracks/${trackId}/stems/${audioSource}?preview=1`
   const halfW = highwayRef.current?.clientWidth ? highwayRef.current.clientWidth / 2 : 0
   const highwayHeight = totalRows * ROW_H
   const totalDur = Math.max(duration || 0, ...sylls.map((s) => s.time_s + s.duration_s))

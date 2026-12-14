@@ -10,6 +10,16 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.18.2',
+    date: '2026-12-14',
+    summary:
+      'Editor fix for the highway drifting off the music after skipping. Songs played in sync from the start, but any seek (scrub, click-to-seek, skip buttons) left the notes up to ~450 ms early or late until the next seek. Chrome lands Ogg Vorbis seeks away from the time it reports, and the highway follows that reported time; the editors now play an Ogg Opus copy, which Chrome seeks to the exact sample.',
+    entries: [
+      { kind: 'fixed', text: 'Beatmap editor, vocal editor, clip audition and the stem crop modal play a seek-accurate Ogg Opus copy of song.ogg / the stems (?preview=1 on the beatmap-file and track-stem endpoints). Measured in Chrome: Vorbis seeks landed -26 ms typically and up to ±450 ms; Opus within ±2 ms.' },
+      { kind: 'changed', text: 'The Opus copy is built with ffmpeg on first open (a few seconds for a full song) and cached under <upload_dir>/preview-audio, outside every track and beatmap folder, so zips, publishing and the game still get the original Vorbis files. Cropping or replacing the audio rebuilds it; if the transcode fails the original file is served.' },
+    ],
+  },
+  {
     version: '1.18.1',
     date: '2026-10-27',
     summary:

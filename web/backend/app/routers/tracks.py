@@ -20,6 +20,7 @@ from ..services.chart_generator import chart_difficulties, generate_full_chart
 from ..services.game_songs import _parse_song_ini
 from ..services.github_publisher import publish_song_folder
 from ..services.jobs import JobKind, JobStatus, create_job, get_job
+from ..services.preview_audio import PREVIEW_MEDIA_TYPE, ensure_preview
 from ..services import lyrics as lyrics_service
 from ..services import sample_packs
 from ..services.separators import DEFAULT_ENGINE, ENGINES, separate_with_engine
@@ -402,9 +403,23 @@ async def delete_background_video(track_id: str):
     return {'ok': True}
 
 
+async def _audio_response(filepath: Path, filename: str, preview: bool) -> FileResponse:
+    """Serve ``filepath``, or its seek-accurate Opus copy when ``preview`` is set
+    (see services/preview_audio.py). The cache sits outside every track and
+    beatmap folder so it's never zipped or published. Falls back to the
+    original if the preview can't be built."""
+    if preview:
+        cache_dir = Path(settings.upload_dir) / 'preview-audio'
+        p = await asyncio.to_thread(ensure_preview, filepath, cache_dir)
+        if p is not None:
+            return FileResponse(p, media_type=PREVIEW_MEDIA_TYPE)
+    return FileResponse(filepath, filename=filename)
+
+
 @router.get('/{track_id}/stems/{stem}')
-async def download_track_stem(track_id: str, stem: str):
-    """Download a stem file from a saved track."""
+async def download_track_stem(track_id: str, stem: str, preview: bool = False):
+    """Download a stem file from a saved track. ``?preview=1`` serves the
+    seek-accurate Opus copy the editors play."""
     track = get_track(track_id)
     if not track:
         raise HTTPException(404, 'Track not found')
@@ -417,7 +432,7 @@ async def download_track_stem(track_id: str, stem: str):
     if not filepath.exists():
         raise HTTPException(404, 'Stem file not found on disk')
 
-    return FileResponse(filepath, filename=filename)
+    return await _audio_response(filepath, filename, preview)
 
 
 @router.get('/{track_id}/stems/{stem}/peaks')
@@ -992,8 +1007,9 @@ async def download_beatmap_zip(track_id: str, beatmap_id: str):
 
 
 @router.get('/{track_id}/beatmaps/{beatmap_id}/download/{filename}')
-async def download_beatmap_file(track_id: str, beatmap_id: str, filename: str):
-    """Download a single file (notes.chart, song.ogg, song.ini, album.png) from a beatmap."""
+async def download_beatmap_file(track_id: str, beatmap_id: str, filename: str, preview: bool = False):
+    """Download a single file (notes.chart, song.ogg, song.ini, album.png) from a beatmap.
+    ``?preview=1`` on an audio file serves the seek-accurate Opus copy the editor plays."""
     if '/' in filename or '\\' in filename or filename.startswith('.'):
         raise HTTPException(400, 'Invalid filename')
     bm_dir = get_beatmap_dir(track_id, beatmap_id)
@@ -1002,7 +1018,7 @@ async def download_beatmap_file(track_id: str, beatmap_id: str, filename: str):
     fp = bm_dir / filename
     if not fp.exists() or not fp.is_file():
         raise HTTPException(404, 'File not found')
-    return FileResponse(str(fp), filename=filename)
+    return await _audio_response(fp, filename, preview)
 
 
 @router.get('/{track_id}/beatmaps/{beatmap_id}/song-peaks')

@@ -3138,7 +3138,7 @@ export default function BeatmapEditor() {
     if (clip.sourceId) {
       const src = chart.importedSources.find((s) => s.id === clip.sourceId)
       if (!src) return
-      url = `/api/tracks/${src.trackId}/beatmaps/${src.beatmapId}/download/song.ogg`
+      url = `/api/tracks/${src.trackId}/beatmaps/${src.beatmapId}/download/song.ogg?preview=1`
       start = clip.startSec
       end = clip.endSec
     } else {
@@ -3916,9 +3916,13 @@ export default function BeatmapEditor() {
     }
   }
 
+  // `preview=1` serves a seek-accurate Ogg Opus copy instead of the game's Ogg
+  // Vorbis file. Chromium lands Vorbis seeks up to ~450 ms away from the
+  // currentTime it reports, so the highway (driven by currentTime) drifted
+  // off the music after every skip. See backend services/preview_audio.py.
   const audioSrc = audioSource === 'track-song'
-    ? `/api/tracks/${trackId}/stems/song`
-    : `/api/tracks/${trackId}/beatmaps/${beatmapId}/download/song.ogg?v=${cropVersion}`
+    ? `/api/tracks/${trackId}/stems/song?preview=1`
+    : `/api/tracks/${trackId}/beatmaps/${beatmapId}/download/song.ogg?preview=1&v=${cropVersion}`
   // Preserve the playhead across an audioSrc swap. Captured pre-swap, applied
   // once the new <audio> reports loaded metadata.
   const pendingSeekRef = useRef<number | null>(null)
