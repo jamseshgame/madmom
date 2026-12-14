@@ -345,7 +345,7 @@ export default function CropStemsModal({
 
         <audio
           ref={audioRef}
-          src={`/api/tracks/${trackId}/stems/${stem}${nonce ? `?v=${nonce}` : ''}`}
+          src={`/api/tracks/${trackId}/stems/${stem}?preview=1${nonce ? `&v=${nonce}` : ''}`}
           preload="none"
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
