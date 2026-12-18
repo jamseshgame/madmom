@@ -115,3 +115,20 @@ def test_cannot_overwrite_builtin_drums_v1(client: TestClient):
         },
     })
     assert r.status_code == 409
+
+
+def test_stem_list_leads_with_the_auto_preset(client: TestClient):
+    guitar = client.get('/api/generation-presets?stem=guitar').json()
+    assert guitar[0]['name'] == 'auto' and guitar[0]['resolves_to'] == 'guitar-v1'
+    assert 'guitar-v1' in _names(guitar)
+    drums = client.get('/api/generation-presets?stem=drums').json()
+    assert drums[0]['name'] == 'auto' and drums[0]['resolves_to'].startswith('drums-v')
+    # The unfiltered list (presets page) has no stem to resolve `auto` for.
+    assert 'auto' not in _names(client.get('/api/generation-presets').json())
+
+
+def test_auto_is_a_reserved_name(client: TestClient):
+    body = {'name': 'auto', 'generation': {k: {'engine': 'x', 'params': {}} for k in
+                                           ('onsets', 'pitches', 'quantized', 'lanes_expert', 'lanes_filtered')}}
+    assert client.post('/api/generation-presets', json=body).status_code == 409
+    assert client.delete('/api/generation-presets/auto').status_code == 409

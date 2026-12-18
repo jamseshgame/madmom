@@ -1,4 +1,4 @@
-import { GENERATION_DEFAULTS, type GenerationState } from './generationTypes'
+import { AUTO_PRESET, GENERATION_DEFAULTS, type GenerationState } from './generationTypes'
 
 export const STORAGE_KEY = 'stem-result-generation-v1'
 
@@ -6,11 +6,14 @@ interface StoredShape {
   generation: GenerationState
   // Multi-select picker: empty string means "Custom" (use the live `generation`
   // state). Empty array means nothing picked yet — the UI treats that as "fall
-  // back to v1 once presets load".
+  // back to auto once presets load".
   activePresets: string[]
+  // Written by every save since `auto` became the default. A stored value
+  // without it pre-dates `auto`; see the migration in loadStoredGeneration.
+  autoDefault?: boolean
 }
 
-const DEFAULT_PRESETS: string[] = ['v1']
+const DEFAULT_PRESETS: string[] = [AUTO_PRESET]
 
 export function loadStoredGeneration(): StoredShape {
   try {
@@ -39,6 +42,13 @@ export function loadStoredGeneration(): StoredShape {
     } else {
       activePresets = [...DEFAULT_PRESETS]
     }
+    // One-time migration: before `auto` existed the untouched default was
+    // ['v1'], which is indistinguishable from never having chosen. Move it to
+    // `auto` once; a later explicit pick of v1 is saved with the marker and
+    // sticks.
+    if (!parsed.autoDefault && activePresets.length === 1 && activePresets[0] === 'v1') {
+      activePresets = [...DEFAULT_PRESETS]
+    }
     return { generation, activePresets }
   } catch {
     return { generation: structuredClone(GENERATION_DEFAULTS), activePresets: [...DEFAULT_PRESETS] }
@@ -47,7 +57,7 @@ export function loadStoredGeneration(): StoredShape {
 
 export function saveStoredGeneration(generation: GenerationState, activePresets: string[]): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ generation, activePresets }))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ generation, activePresets, autoDefault: true }))
   } catch {
     // Quota or disabled storage — silently drop, in-memory state stays valid.
   }

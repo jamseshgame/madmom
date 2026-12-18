@@ -1,0 +1,242 @@
+"""S3 engine: `harmonic-cluster` — one pitch per *kind* of note, not per note.
+
+A lane chart needs to know two things about each note: is it the same thing
+the player just hit, and if not, did it go up or down. Per-note pitch
+trackers answer neither reliably on a guitar stem: pyin is unvoiced on most
+strummed or distorted notes, and polyphonic transcription reports a
+different subset of a chord's notes on every strum, so the lanes jitter
+while the guitarist is holding one chord.
+
+This engine first asks "which notes sound the same?" and only then "what
+pitch is that sound?":
+
+  1. each onset gets a spectrum: the constant-Q magnitude averaged from just
+     after the attack to the next onset (at most 300 ms);
+  2. the spectra are clustered (average linkage, cosine distance, cut at
+     `cluster_distance`), so every strum of one chord and every repeat of
+     one riff note lands in one cluster;
+  3. each cluster gets a single pitch from its *mean* spectrum — the lowest
+     strong peak of a harmonic-summation salience, i.e. the root of a chord
+     or the fundamental of a single note. Averaging tens of notes is what
+     makes that estimate stable.
+
+Every note of a cluster reports the same `dominant_midi`, so the lane engine
+keeps the lane while the chord holds and moves it when the chord changes.
+
+Muted strums ("chucks" between funk stabs, the scratches inside a strumming
+pattern) are clicks with no pitch of their own; a charter keeps them on the
+lane the hand is already on. A note that dies within `ghost_max_ms` is
+flagged `ghost` and reports the pitch of the last real note.
+The engine also emits `duration_s` (how long the note rings, for sustains)
+and `velocity` (relative loudness, for difficulty reduction).
+
+librosa + scipy only.
+"""
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from ..audio_io import load_audio
+from ..registry import EngineSpec, Stage, register_engine
+
+
+_PARAMS_SCHEMA = {
+    'cluster_distance': {'type': 'number', 'min': 0.02, 'max': 0.4, 'step': 0.01, 'default': 0.10,
+                         'label': 'Cluster cut (cosine distance; lower = more distinct notes)'},
+    'window_ms': {'type': 'number', 'min': 60, 'max': 600, 'step': 10, 'default': 300,
+                  'label': 'Longest stretch of a note used for its spectrum (ms)'},
+    'salience_floor': {'type': 'number', 'min': 0.2, 'max': 0.95, 'step': 0.05, 'default': 0.5,
+                       'label': 'A peak counts as the root when this strong vs the strongest'},
+    'ghost_max_ms': {'type': 'number', 'min': 0, 'max': 200, 'step': 5, 'default': 70,
+                     'label': 'A note gone within this time is a muted strum: it keeps the previous pitch (ms)'},
+    'sustain_decay': {'type': 'number', 'min': 0.05, 'max': 0.9, 'step': 0.05, 'default': 0.3,
+                      'label': 'A note has ended when its level falls to this fraction of its peak'},
+}
+
+_SR = 22050
+_HOP = 256
+_BPO = 36  # three bins per semitone
+_OCTAVES = 6
+_MIDI_LOW = 39.0  # MIDI pitch of CQT bin 0 (one semitone under a guitar's low E)
+_MAX_CLUSTER_NOTES = 4000
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat().replace('+00:00', 'Z')
+
+
+def cqt_magnitude(y: np.ndarray, sr: int) -> np.ndarray:
+    import librosa
+
+    fmin = float(librosa.midi_to_hz(_MIDI_LOW))
+    return np.abs(librosa.cqt(y, sr=sr, hop_length=_HOP, fmin=fmin,
+                              n_bins=_BPO * _OCTAVES, bins_per_octave=_BPO)).astype(np.float32)
+
+
+def harmonic_salience(spec: np.ndarray, harmonics: int = 5) -> np.ndarray:
+    """Sum each bin with its first few harmonics (weighted 1/k): energy at a
+    fundamental's bin is reinforced, energy at a lone overtone is not."""
+    sal = np.zeros_like(spec, dtype=np.float64)
+    n = spec.shape[0]
+    for k in range(1, harmonics + 1):
+        shift = int(round(_BPO * np.log2(k)))
+        if shift < n:
+            sal[:n - shift] += spec[shift:] / k
+    return sal
+
+
+def root_pitch(mean_spec: np.ndarray, floor: float = 0.5) -> tuple[float, float]:
+    """(MIDI pitch, confidence) of the lowest strong salience peak."""
+    sal = harmonic_salience(mean_spec)
+    top = float(sal.max())
+    if top <= 0:
+        return float('nan'), 0.0
+    thr = floor * top
+    for k in range(1, len(sal) - 1):
+        if sal[k] >= thr and sal[k] >= sal[k - 1] and sal[k] >= sal[k + 1]:
+            return _MIDI_LOW + k / (_BPO / 12.0), float(min(1.0, sal[k] / top))
+    return _MIDI_LOW + float(np.argmax(sal)) / (_BPO / 12.0), 1.0
+
+
+def note_features(cqt: np.ndarray, times: np.ndarray, window_s: float,
+                  decay: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per onset: mean spectrum, level, ring-out duration (s)."""
+    n_frames = cqt.shape[1]
+    frame_s = _HOP / _SR
+    level = cqt.astype(np.float64).sum(axis=0)
+    spectra = np.zeros((len(times), cqt.shape[0]), dtype=np.float64)
+    levels = np.zeros(len(times))
+    durations = np.zeros(len(times))
+    for i, t in enumerate(times):
+        t_next = float(times[i + 1]) if i + 1 < len(times) else float('inf')
+        a = min(n_frames - 1, int(round((t + 0.015) / frame_s)))
+        b = int(round((min(t_next - 0.010, t + window_s)) / frame_s))
+        b = max(a + 2, min(n_frames, b))
+        seg = cqt[:, a:b]
+        if seg.shape[1] == 0:
+            continue
+        spectra[i] = seg.mean(axis=1)
+        levels[i] = float(level[a:b].mean())
+        # Ring-out: first frame under `decay` × the note's own peak, looking
+        # no further than the next onset (the lane engine trims the tail).
+        peak = float(level[a:min(n_frames, a + 8)].max())
+        end = n_frames if t_next == float('inf') else min(n_frames, int(round(t_next / frame_s)))
+        tail = level[a:end]
+        under = np.nonzero(tail < decay * peak)[0]
+        stop = int(under[0]) if len(under) else len(tail)
+        durations[i] = max(0.0, (a + stop) * frame_s - t)
+    return spectra, levels, durations
+
+
+def cluster_spectra(spectra: np.ndarray, distance: float) -> np.ndarray:
+    """Cluster label per note (labels are arbitrary positive ints)."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+
+    n = len(spectra)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    # Semitone resolution + log compression: robust to tuning drift and to
+    # how hard a note was hit; unit length so cosine distance compares shape.
+    semis = spectra.reshape(n, -1, _BPO // 12).sum(axis=2)
+    x = np.log1p(20.0 * semis / (float(semis.max()) + 1e-9))
+    norm = np.linalg.norm(x, axis=1, keepdims=True)
+    silent = norm[:, 0] < 1e-9
+    x = x / np.maximum(norm, 1e-9)
+    labels = np.zeros(n, dtype=np.int64)
+    # A note with no energy has no direction to compare (cosine distance is
+    # NaN): it keeps label 0 and is left out of the clustering.
+    voiced = np.flatnonzero(~silent)
+    offset = 0
+    # Linkage is O(n²) in memory; very long parts are clustered in blocks.
+    for start in range(0, len(voiced), _MAX_CLUSTER_NOTES):
+        idx = voiced[start:start + _MAX_CLUSTER_NOTES]
+        if len(idx) == 1:
+            lab = np.ones(1, dtype=np.int64)
+        else:
+            lab = fcluster(linkage(x[idx], method='average', metric='cosine'), t=distance, criterion='distance')
+        labels[idx] = lab + offset
+        offset += int(lab.max())
+    return labels
+
+
+def analyse_notes(y: np.ndarray, sr: int, times: np.ndarray, params: dict[str, Any]) -> list[dict[str, Any]]:
+    cqt = cqt_magnitude(y, sr)
+    spectra, levels, durations = note_features(
+        cqt, times, float(params.get('window_ms', 300)) / 1000.0, float(params.get('sustain_decay', 0.3)),
+    )
+    labels = cluster_spectra(spectra, float(params.get('cluster_distance', 0.10)))
+    floor = float(params.get('salience_floor', 0.5))
+    pitch_of: dict[int, tuple[float, float]] = {}
+    for lab in np.unique(labels):
+        if lab == 0:
+            pitch_of[0] = (float('nan'), 0.0)
+            continue
+        pitch_of[int(lab)] = root_pitch(spectra[labels == lab].mean(axis=0), floor)
+    loud = float(np.percentile(levels, 95)) if len(levels) else 0.0
+    ghost_s = float(params.get('ghost_max_ms', 70)) / 1000.0
+    out: list[dict[str, Any]] = []
+    held: tuple[int | None, float | None, int] = (None, None, 0)  # last real note: midi, confidence, cluster
+    for i, t in enumerate(times):
+        midi, conf = pitch_of[int(labels[i])]
+        pitched = not np.isnan(midi)
+        m = int(np.clip(round(midi), 21, 108)) if pitched else None
+        c: float | None = float(conf) if pitched else None
+        cluster = int(labels[i])
+        ghost = bool(durations[i] < ghost_s or not pitched)
+        if ghost and held[0] is not None:
+            m, c, cluster = held
+        elif not ghost:
+            held = (m, c, cluster)
+        out.append({
+            'time_s': float(t),
+            'dominant_midi': m,
+            'dominant_confidence': c,
+            'polyphony': 1,
+            'all_pitches_midi': [m] if m is not None else [],
+            'duration_s': float(durations[i]),
+            'velocity': float(min(1.0, levels[i] / loud)) if loud > 0 else 0.5,
+            'cluster': cluster,
+            'ghost': ghost,
+        })
+    # Ghost notes before the first real note take the pitch that follows.
+    nxt: tuple[int | None, float | None, int] | None = None
+    for entry in reversed(out):
+        if not entry['ghost']:
+            nxt = (entry['dominant_midi'], entry['dominant_confidence'], entry['cluster'])
+        elif entry['dominant_midi'] is None and nxt is not None and nxt[0] is not None:
+            entry['dominant_midi'], entry['dominant_confidence'], entry['cluster'] = nxt
+            entry['all_pitches_midi'] = [nxt[0]]
+    return out
+
+
+def run_harmonic_cluster(
+    audio_path: Path,
+    upstream: dict,
+    params: dict[str, Any],
+    on_progress: Callable[[str, int, str], None],
+) -> dict[str, Any]:
+    if audio_path is None:
+        raise ValueError('harmonic-cluster requires a stem audio file')
+    onsets = upstream.get('onsets')
+    if onsets is None:
+        raise ValueError('harmonic-cluster requires upstream onsets')
+    times = np.asarray(sorted(float(o['time_s']) for o in onsets['onsets']), dtype=np.float64)
+    on_progress('load', 5, 'Loading audio…')
+    y, sr = load_audio(audio_path, target_sr=_SR, mono=True)
+    on_progress('analyse', 25, f'Clustering {len(times)} notes by sound…')
+    per_onset = analyse_notes(y, sr, times, params)
+    n_clusters = len({p['cluster'] for p in per_onset})
+    on_progress('done', 100, f'{len(per_onset)} notes in {n_clusters} clusters')
+    return {'engine': 'harmonic-cluster', 'params': params, 'generated_at': _now(), 'per_onset': per_onset}
+
+
+register_engine(Stage.PITCHES, EngineSpec(
+    id='harmonic-cluster',
+    display_name='Harmonic clustering (one pitch per kind of note; guitar / bass / keys)',
+    params_schema=_PARAMS_SCHEMA,
+    runner=run_harmonic_cluster,
+))

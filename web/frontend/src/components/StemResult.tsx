@@ -736,7 +736,7 @@ export default function StemResult({ jobId, metadata }: StemResultProps) {
                   )}
 
                   {stem !== 'vocals' && !bm && activePresets.length > 0 &&
-                    !(activePresets.length === 1 && activePresets[0] === 'v1') && (
+                    !(activePresets.length === 1 && (activePresets[0] === 'v1' || activePresets[0] === 'auto')) && (
                     <span
                       className="self-center text-[10px] text-gray-500 italic mt-0.5"
                       title={`Generation ${activePresets.length === 1 ? 'preset' : 'presets'}: ${activePresets.map((n) => n || 'Custom').join(', ')}`}

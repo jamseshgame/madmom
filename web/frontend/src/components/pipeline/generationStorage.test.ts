@@ -34,7 +34,22 @@ describe('generationStorage', () => {
   it('returns defaults when no entry stored', () => {
     const { generation, activePresets } = loadStoredGeneration()
     expect(generation).toEqual(GENERATION_DEFAULTS)
-    expect(activePresets).toEqual(['v1'])
+    expect(activePresets).toEqual(['auto'])
+  })
+
+  it('migrates the pre-auto default (["v1"], no marker) to auto', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ generation: GENERATION_DEFAULTS, activePresets: ['v1'] }))
+    expect(loadStoredGeneration().activePresets).toEqual(['auto'])
+  })
+
+  it('keeps an explicit v1 pick saved after auto became the default', () => {
+    saveStoredGeneration(GENERATION_DEFAULTS, ['v1'])
+    expect(loadStoredGeneration().activePresets).toEqual(['v1'])
+  })
+
+  it('does not migrate other pre-auto selections', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ generation: GENERATION_DEFAULTS, activePresets: ['v1', 'v6'] }))
+    expect(loadStoredGeneration().activePresets).toEqual(['v1', 'v6'])
   })
 
   it('round-trips a stored value', () => {
@@ -52,7 +67,7 @@ describe('generationStorage', () => {
     localStorage.setItem(STORAGE_KEY, '{not json')
     const { generation, activePresets } = loadStoredGeneration()
     expect(generation).toEqual(GENERATION_DEFAULTS)
-    expect(activePresets).toEqual(['v1'])
+    expect(activePresets).toEqual(['auto'])
   })
 
   it('falls back to defaults when stored value is missing keys', () => {
@@ -63,7 +78,7 @@ describe('generationStorage', () => {
     expect(generation.pitches).toEqual(GENERATION_DEFAULTS.pitches)
     expect(generation.lanes_expert).toEqual(GENERATION_DEFAULTS.lanes_expert)
     expect(generation.onsets).toEqual({ engine: 'aubio-onset', params: {} })
-    expect(activePresets).toEqual(['v1'])
+    expect(activePresets).toEqual(['auto'])
   })
 
   it('migrates legacy single-string activePreset to a one-element array', () => {
@@ -86,7 +101,7 @@ describe('generationStorage', () => {
     localStorage.clear()
     const { generation, activePresets } = loadStoredGeneration()
     expect(generation).toEqual(GENERATION_DEFAULTS)
-    expect(activePresets).toEqual(['v1'])
+    expect(activePresets).toEqual(['auto'])
   })
 
   it('saveStoredGeneration tolerates localStorage quota errors silently', () => {

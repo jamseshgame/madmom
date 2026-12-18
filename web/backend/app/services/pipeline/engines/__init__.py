@@ -58,3 +58,8 @@ from . import onsets_adtof  # noqa: F401
 # Pitched-instrument V3 engines: contour-dp lanes, phrase-consistency filter,
 # importance-score difficulty.
 from . import difficulty_importance, lanes_contour, phrase_consistency  # noqa: F401
+
+# One-shot guitar column: madmom CNN onsets gated on the beat grid,
+# harmonic-cluster pitches, guitar-lanes, guitar-reduction difficulties.
+# madmom / librosa / scipy are imported lazily inside the runners.
+from . import difficulty_guitar, lanes_guitar, onsets_madmom, pitches_harmonic  # noqa: F401

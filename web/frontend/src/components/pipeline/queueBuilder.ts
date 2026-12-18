@@ -38,7 +38,11 @@ export async function materializeQueue(
     } else {
       const p = presetsList.find((x) => x.name === name)
       if (!p) throw new Error(`Preset "${name}" no longer exists`)
-      queue.push({ preset: name, generation: presetToGeneration(p) })
+      // `auto` is recorded as the preset it resolved to for this stem; picking
+      // `auto` and that preset together still generates it once.
+      const resolved = p.resolves_to ?? name
+      if (queue.some((q) => q.preset === resolved)) continue
+      queue.push({ preset: resolved, generation: presetToGeneration(p) })
     }
   }
   return queue

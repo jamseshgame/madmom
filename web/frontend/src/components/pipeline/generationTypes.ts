@@ -46,10 +46,19 @@ export const GENERATION_DEFAULTS: GenerationState = {
 // A saved bundle of {engine, params} choices for each V2 stage. Built-in
 // presets ship with the backend; user-saved ones live in
 // <upload_dir>/generation_presets.json. The picker on the modal lists both.
+// The picker's default entry. The backend synthesises it per stem (GET
+// /api/generation-presets?stem=…) as a copy of the preset that charts that
+// stem best — guitar-v1 for pitched stems, the drum presets for drums — so one
+// saved selection works whichever stem's Generate button is pressed.
+export const AUTO_PRESET = 'auto'
+
 export interface GenerationPreset {
   name: string
   description?: string
   builtin?: boolean
+  // Only on the synthetic `auto` preset: the real preset it stands for. The
+  // generated beatmap is labelled with this name rather than "auto".
+  resolves_to?: string
   // Optional stem allow-list. Omitted/undefined = universal (preset
   // appears for every stem). When set, the backend filters this preset
   // out of GET /api/generation-presets?stem=... responses whose stem
