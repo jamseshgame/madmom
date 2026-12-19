@@ -22,20 +22,20 @@ level has the same "chord every Nth note" feel as Expert.
 """
 from __future__ import annotations
 
-import bisect
 import datetime as dt
 from itertools import combinations
 from typing import Any
 
 from ..registry import EngineSpec, Stage, register_engine
 from ..tempo_math import build_tempo_segments, tick_to_seconds
+from .guitar_phrasing import DEFAULT_DENSITY, apply_holds, mark_slides, note_importance, select_notes
 from .lanes_guitar import accent_chords
 
 
 DEFAULT_LEVELS: dict[str, dict[str, Any]] = {
-    'hard': {'min_gap_beats': 0.5, 'min_gap_ms': 140, 'max_lane': 4},
-    'medium': {'min_gap_beats': 1.0, 'min_gap_ms': 280, 'max_lane': 3},
-    'easy': {'min_gap_beats': 2.0, 'min_gap_ms': 500, 'max_lane': 2},
+    'hard': {'min_gap_beats': 0.5, 'min_gap_ms': 140, 'max_lane': 4, **DEFAULT_DENSITY['hard']},
+    'medium': {'min_gap_beats': 1.0, 'min_gap_ms': 280, 'max_lane': 3, **DEFAULT_DENSITY['medium']},
+    'easy': {'min_gap_beats': 2.0, 'min_gap_ms': 500, 'max_lane': 2, **DEFAULT_DENSITY['easy']},
 }
 
 _PARAMS = {
@@ -46,6 +46,14 @@ _PARAMS = {
                            'label': 'Accent chord on every Nth kept note (0 = single notes only)'},
     'phrase_gap_beats': {'type': 'number', 'min': 0.5, 'max': 8, 'step': 0.5, 'default': 2.0,
                          'label': 'A rest this long (beats) starts a new phrase'},
+    'hold_share': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': 0.3,
+                   'label': 'Holds are added where the playing carries on until this share of the notes is held'},
+    'hold_min_gap_beats': {'type': 'number', 'min': 0.5, 'max': 4, 'step': 0.25, 'default': 0.75,
+                           'label': 'Room after a note before it can be held (beats)'},
+    'hold_ring_ratio': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': 0.5,
+                        'label': 'Share of that room the note must ring through to be held'},
+    'slide_share': {'type': 'number', 'min': 0, 'max': 0.5, 'step': 0.01, 'default': 0.16,
+                    'label': 'Share of notes that slide into the next one (0 = no slides)'},
 }
 
 
@@ -69,32 +77,15 @@ def metric_weight_fn(grid: dict, resolution: int):
     return weight
 
 
-def importance(ev: dict, weight: int, phrase_start: bool) -> float:
-    vel = ev.get('velocity')
-    return (10.0 * weight + 3.0 * (float(vel) if vel is not None else 0.5)
-            + (2.0 if int(ev.get('sustain', 0)) > 0 else 0.0) + (1.0 if phrase_start else 0.0))
+def importance(ev: dict, weight: int, phrase_start: bool, moves: bool = False) -> float:
+    return note_importance(weight, ev.get('velocity'), int(ev.get('sustain', 0)) > 0, phrase_start, moves)
 
 
 def select_spaced(ticks: list[int], times: list[float], scores: list[float],
                   gap_ticks: int, gap_s: float) -> list[int]:
     """Indices of the notes kept: best score first, never closer than the gap
     (in ticks and in seconds) to a note already kept."""
-    order = sorted(range(len(ticks)), key=lambda i: (-scores[i], ticks[i]))
-    kept: list[int] = []  # indices, sorted by tick
-    kept_ticks: list[int] = []
-    for i in order:
-        pos = bisect.bisect_left(kept_ticks, ticks[i])
-        ok = True
-        for j in (pos - 1, pos):
-            if 0 <= j < len(kept):
-                k = kept[j]
-                if abs(ticks[k] - ticks[i]) < gap_ticks or abs(times[k] - times[i]) < gap_s - 1e-6:
-                    ok = False
-                    break
-        if ok:
-            kept.insert(pos, i)
-            kept_ticks.insert(pos, ticks[i])
-    return kept
+    return select_notes(ticks, times, scores, gap_ticks, gap_s)
 
 
 def fold_lanes(lanes: list[int], max_lane: int) -> list[int]:
@@ -120,8 +111,16 @@ def fold_lanes(lanes: list[int], max_lane: int) -> list[int]:
     return [best_map[lane] for lane in lanes]
 
 
+def _moves(ev: dict, prev: dict | None) -> bool:
+    if prev is None:
+        return False
+    if ev.get('midi') is not None and prev.get('midi') is not None:
+        return ev['midi'] != prev['midi']
+    return min(ev['frets']) != min(prev['frets'])
+
+
 def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, resolution: int,
-                 every: int, phrase_gap_beats: float) -> list[dict]:
+                 every: int, phrase_gap_beats: float, phrasing: dict[str, Any] | None = None) -> list[dict]:
     events = sorted((ev for ev in lanes if ev.get('frets')), key=lambda e: int(e['tick']))
     if not events:
         return []
@@ -129,10 +128,13 @@ def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, res
     ticks = [int(e['tick']) for e in events]
     times = [tick_to_seconds(t, segs, resolution) for t in ticks]
     phrase_gap = int(phrase_gap_beats * resolution)
-    scores = [importance(ev, weight(t), i == 0 or t - ticks[i - 1] >= phrase_gap)
+    scores = [importance(ev, weight(t), i == 0 or t - ticks[i - 1] >= phrase_gap,
+                         _moves(ev, events[i - 1] if i else None))
               for i, (ev, t) in enumerate(zip(events, ticks))]
     gap_ticks = int(round(float(level.get('min_gap_beats', 0)) * resolution))
-    kept = select_spaced(ticks, times, scores, gap_ticks, float(level.get('min_gap_ms', 0)) / 1000.0)
+    kept = select_notes(ticks, times, scores, gap_ticks, float(level.get('min_gap_ms', 0)) / 1000.0,
+                        max_nps=float(level.get('max_nps') or 0), max_peak_nps=float(level.get('max_peak_nps') or 0),
+                        max_notes=int(level.get('max_notes') or 0))
 
     max_lane = int(level.get('max_lane', 4))
     anchors = fold_lanes([min(7 if f == 7 else int(f) for f in events[i]['frets']) % 7 for i in kept], max_lane)
@@ -152,7 +154,15 @@ def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, res
             ev['frets'] = [lane, lane + 1] if lane < max_lane else [max_lane - 1, max_lane]
         else:
             ev['frets'] = [lane]
+        ev.pop('slide', None)
         out.append(ev)
+    if any(ev.get('ring') is not None for ev in out):
+        # Dropping notes opens room, so slides and holds are worked out again for this level. They
+        # need to know how the notes ring; charts from other lane engines carry none and keep theirs.
+        rules = dict(phrasing or {})
+        rules.setdefault('slide_max_gap_beats', max(2.0, 2.0 * float(level.get('min_gap_beats', 0))))
+        mark_slides(out, resolution, rules)
+        apply_holds(out, resolution, rules)
     return out
 
 
@@ -171,7 +181,7 @@ def run_guitar_reduction(audio_path, upstream, params, on_progress):
         level = {**DEFAULT_LEVELS[diff], **(params.get(diff) or {})}
         by_difficulty[diff] = {
             'engine': 'guitar-reduction', 'params': level, 'generated_at': _now(),
-            'lanes': reduce_level(inp['lanes'], level, grid, segs, resolution, every, phrase_gap),
+            'lanes': reduce_level(inp['lanes'], level, grid, segs, resolution, every, phrase_gap, params),
         }
     on_progress('done', 100, ' / '.join(f'{d}={len(v["lanes"])}' for d, v in by_difficulty.items()))
     return {'engine': 'guitar-reduction', 'params': params, 'generated_at': _now(),
@@ -180,6 +190,6 @@ def run_guitar_reduction(audio_path, upstream, params, on_progress):
 
 for _stage in (Stage.LANES_HARD, Stage.LANES_MEDIUM, Stage.LANES_EASY):
     register_engine(_stage, EngineSpec(
-        id='guitar-reduction', display_name='Guitar reduction (8ths / beats / half notes, folded lanes)',
+        id='guitar-reduction', display_name='Guitar reduction (8ths / beats / half notes, density caps, folded lanes)',
         params_schema=_PARAMS, runner=run_guitar_reduction,
     ))

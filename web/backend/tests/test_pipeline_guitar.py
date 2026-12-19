@@ -11,9 +11,13 @@ import numpy as np
 import pytest
 
 from app.services.pipeline import engines  # noqa: F401  (registers engines)
-from app.services.pipeline.engines import difficulty_guitar, lanes_guitar, onsets_madmom, pitches_harmonic
+from app.services.pipeline.engines import (
+    difficulty_guitar, guitar_phrasing, lanes_guitar, onsets_madmom, pitches_harmonic,
+)
 from app.services.pipeline.registry import Stage, get_engine
 from app.services.pipeline.schemas.lanes import LaneEvent
+from app.services.pipeline.evaluate import parse_chart
+from app.services.pipeline.serialize import serialize_chart
 
 RES = 192
 BEAT_S = 0.5  # 120 BPM
@@ -163,6 +167,42 @@ def test_muted_strum_inherits_the_held_pitch():
     assert notes[2]['dominant_midi'] > notes[0]['dominant_midi']
 
 
+def _rhythm_and_riff(riff: list[int | None], sr: int = 22050, step_s: float = 0.4) -> tuple[np.ndarray, np.ndarray]:
+    """A low E strummed on every step, with `riff[i]` (or nothing) plucked over it."""
+    parts = []
+    for m in riff:
+        strum = _pluck(40, step_s, sr) + 0.7 * _pluck(47, step_s, sr)  # E2 + B2
+        parts.append(strum + (_pluck(m, step_s, sr) if m is not None else 0.0))
+    return np.concatenate(parts).astype(np.float32), np.arange(len(riff)) * step_s
+
+
+def test_top_voice_follows_the_riff_over_a_strummed_chord():
+    riff = [62, 69, 67, 72, 69, 67, None, 62, 69, 67, 72, None, 69, 62]  # D4 A4 G4 C5 … over the same chord
+    y, times = _rhythm_and_riff(riff)
+    root = pitches_harmonic.analyse_notes(y, 22050, times, {})
+    assert len({n['dominant_midi'] for n in root}) == 1 and root[0]['dominant_midi'] < 55  # the chord, every time
+    top = pitches_harmonic.analyse_notes(y, 22050, times, {'voice': 'top'})
+    for want, note, was in zip(riff, top, root):
+        if want is None:
+            assert note['voice'] == 'rhythm' and note['velocity'] == pytest.approx(0.5 * was['velocity'])
+        else:
+            assert note['voice'] == 'top' and abs(note['dominant_midi'] - want) <= 1
+            assert note['velocity'] == was['velocity'] and note['ghost'] is False
+    # A strum with no riff note stays on the line's last pitch, so the lane does not drop to the chord.
+    assert top[6]['dominant_midi'] == top[5]['dominant_midi'] and top[11]['dominant_midi'] == top[10]['dominant_midi']
+
+
+def test_top_voice_leaves_a_stem_without_a_higher_line_alone():
+    y, times = _rhythm_and_riff([None] * 10 + [64, 71])
+    root = pitches_harmonic.analyse_notes(y, 22050, times, {})
+    top = pitches_harmonic.analyse_notes(y, 22050, times, {'voice': 'top'})
+    assert top == root and all('voice' not in n for n in top)
+    # An onset reported past the end of the audio is a strum with no upper note, not a crash.
+    y, times = _rhythm_and_riff([62, 69, 67, 72, 69, 67, 62, 69, 67, 72])
+    late = pitches_harmonic.analyse_notes(y, 22050, np.append(times, 60.0), {'voice': 'top', 'rhythm_duck': 3})
+    assert late[-1]['voice'] == 'rhythm' and 0.0 <= late[-1]['velocity'] <= 1.0
+
+
 # ── guitar-lanes ─────────────────────────────────────────────────────────
 
 
@@ -252,6 +292,164 @@ def test_guitar_lanes_sustains_long_ringing_notes_only():
     assert all(ev['sustain'] == 0 for ev in short['lanes'])
 
 
+# ── density, holds, slides (guitar_phrasing) ─────────────────────────────
+
+def _max_in_span(times: list[float], span_s: float) -> int:
+    return max(sum(1 for u in times if t <= u < t + span_s) for t in times)
+
+
+def test_select_notes_respects_burst_sustained_and_absolute_caps():
+    n = 8 * 40  # 8 notes/s for 40 s
+    ticks = list(range(n))
+    times = [i / 8 for i in range(n)]
+    scores = [float(4 - (i % 4)) for i in range(n)]
+    kept = guitar_phrasing.select_notes(ticks, times, scores, max_nps=2.0, max_peak_nps=3.0)
+    kept_times = [times[i] for i in kept]
+    assert kept == sorted(kept)
+    assert _max_in_span(kept_times, 10.0) <= 30 and _max_in_span(kept_times, 30.0) <= 60
+    assert all(i % 4 == 0 for i in kept)  # the strongest positions fill the caps first
+    capped = guitar_phrasing.select_notes(ticks, times, scores, max_nps=2.0, max_peak_nps=3.0, max_notes=40)
+    assert 30 <= len(capped) <= 40
+    assert times[capped[-1]] > 30  # thinned evenly, not cut off at the end
+    assert len(guitar_phrasing.select_notes(ticks, times, scores, max_notes=25)) == 25
+    assert len(guitar_phrasing.select_notes(ticks, times, scores)) == n  # no cap, nothing dropped
+
+
+def test_a_note_that_changes_pitch_outranks_a_repeat():
+    repeat = guitar_phrasing.note_importance(2, 0.8, False, False, moves=False)
+    assert guitar_phrasing.note_importance(2, 0.8, False, False, moves=True) > repeat
+    assert guitar_phrasing.note_importance(3, 0.8, False, False, moves=False) > repeat + 4  # the beat still wins
+
+
+def test_hold_ticks_holds_ringing_notes_that_have_room():
+    hold = guitar_phrasing.hold_ticks
+    assert hold(RES, RES, RES) == RES - RES // 4          # a beat of room, ringing through it
+    assert hold(RES, RES // 2, RES) == 0                  # no room
+    assert hold(RES // 4, RES, RES) == 0                  # a stab: died early
+    assert hold(RES + RES // 4, 6 * RES, RES) == 2 * RES - RES // 4  # long rest: at least to the second beat
+    assert hold(5 * RES, 6 * RES, RES) == 5 * RES         # long rest, long ring: as long as it rings
+    assert hold(3 * RES, None, RES) == 3 * RES            # last note of the chart
+    assert hold(RES // 2, None, RES) == 0
+    assert hold(RES, RES, RES, {'hold_min_gap_beats': 2.0}) == 0
+
+
+def test_sound_carries_on_through_notes_that_ring_into_each_other():
+    ticks = [0, RES, 2 * RES, 3 * RES, 8 * RES]
+    rings = [RES, RES, RES // 4, RES, RES // 2]  # the third note is a stab: the sound stops there
+    sound = guitar_phrasing.sounding_ticks(ticks, rings, RES)
+    assert sound == [2 * RES + RES // 4, RES + RES // 4, RES // 4, RES, RES // 2]
+
+
+def test_apply_holds_always_holds_ringing_notes_and_fills_up_to_the_share():
+    # Every fourth note rings on its own; the others only have room because the playing carries on.
+    events = [{'tick': i * RES, 'frets': [0], 'sustain': 99, 'ring': RES if i % 4 == 1 else RES // 8,
+               'sound': 4 * RES} for i in range(20)]
+    events[1]['slide'] = {'id': 1, 'role': 'start'}
+    assert guitar_phrasing.apply_holds(events, RES) == 6  # 30 % of 20
+    held = [i for i, ev in enumerate(events) if ev['sustain']]
+    assert {5, 9, 13, 17} <= set(held) and 1 not in held  # the ringing ones, never a slide start
+    assert all(events[i]['sustain'] == RES - RES // 4 for i in held if i != 19)
+    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 1.0}) == 19
+    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 0}) == 4  # ringing notes are held regardless
+
+
+def _line(lanes: list[int], step: int = RES, ring: int = RES) -> list[dict]:
+    return [{'tick': i * step, 'frets': [lane], 'sustain': 0, 'ring': ring, 'midi': 50 + 2 * lane, 'velocity': 0.7}
+            for i, lane in enumerate(lanes)]
+
+
+def test_mark_slides_joins_about_one_note_in_six_in_short_chains():
+    events = _line([0, 1, 2, 1] * 25)
+    events[10]['frets'] = [1, 2]  # a chord never slides
+    count = guitar_phrasing.mark_slides(events, RES)
+    assert count == 16
+    roles = [(ev.get('slide') or {}).get('role') for ev in events]
+    assert sum(1 for r in roles if r in ('start', 'middle')) == count
+    assert roles[10] is None and roles[9] not in ('start', 'middle')  # neither from nor into the chord
+    run = 0
+    for i, role in enumerate(roles):
+        if role in ('start', 'middle'):
+            run += 1
+            assert events[i]['sustain'] == 0 and len(events[i]['frets']) == 1
+            assert roles[i + 1] in ('middle', 'end')
+            assert events[i + 1]['slide']['id'] == events[i]['slide']['id']
+            assert 1 <= abs(events[i + 1]['frets'][0] - events[i]['frets'][0]) <= 2
+        else:
+            run = 0
+        assert run <= 3
+    assert guitar_phrasing.mark_slides(events, RES, {'slide_share': 0}) == 0
+    assert all('slide' not in ev for ev in events)
+
+
+def test_mark_slides_needs_a_lane_step_and_a_gap_in_range():
+    assert guitar_phrasing.mark_slides(_line([2] * 40), RES) == 0            # same lane
+    assert guitar_phrasing.mark_slides(_line([0, 1] * 20, step=RES // 4), RES) == 0  # too fast
+    assert guitar_phrasing.mark_slides(_line([0, 1] * 20, step=4 * RES), RES) == 0   # too far apart
+    assert guitar_phrasing.mark_slides(_line([0, 4] * 20), RES) == 0         # too wide a jump
+
+
+def test_slides_are_serialized_the_way_the_editor_writes_them():
+    lanes = [
+        {'tick': 0, 'frets': [0], 'sustain': 0, 'slide': {'id': 1, 'role': 'start'}},
+        {'tick': RES, 'frets': [1], 'sustain': 0, 'slide': {'id': 1, 'role': 'middle'}},
+        {'tick': 2 * RES, 'frets': [2], 'sustain': RES, 'slide': {'id': 1, 'role': 'end'}},
+        {'tick': 4 * RES, 'frets': [3], 'sustain': 0},
+    ]
+    grid = {**_grid(), 'sections': []}
+    chart = serialize_chart(grid, {'ExpertSingle': {'lanes': lanes}}, 'song', RES)
+    section = chart.split('[ExpertSingle]')[1].split('}')[0]
+    rows = [r.strip() for r in section.splitlines() if '=' in r]
+    assert rows == ['0 = E slide 0', f'{RES} = N 1 0', f'{RES} = E slide 1', f'{2 * RES} = N 2 {RES}',
+                    f'{4 * RES} = N 3 0']
+    meta = chart.split('[SlideMeta_ExpertSingle]')[1].split('}')[0]
+    meta_rows = [r.strip() for r in meta.splitlines() if '=' in r]
+    assert meta_rows == ['0 = SL 0 1', f'{RES} = SL 1 1', f'{2 * RES} = SL 2 1']
+    plain = serialize_chart(grid, {'ExpertSingle': {'lanes': [lanes[3]]}}, 'song', RES)
+    assert 'SlideMeta' not in plain and 'E slide' not in plain
+    # The evaluator counts a slide start (no N row) as a note.
+    parsed = parse_chart(chart).sections['ExpertSingle']
+    assert [(t, f) for t, f, _s in parsed] == [(0, 0), (RES, 1), (2 * RES, 2), (4 * RES, 3)]
+
+
+def test_a_slide_chain_broken_after_marking_is_written_as_plain_notes():
+    lanes = [
+        {'tick': 0, 'frets': [0], 'sustain': 0, 'slide': {'id': 1, 'role': 'start'}},
+        {'tick': RES, 'frets': [0], 'sustain': 0, 'slide': {'id': 1, 'role': 'end'}},  # re-laned onto the same lane
+        {'tick': 2 * RES, 'frets': [1], 'sustain': 0, 'slide': {'id': 2, 'role': 'start'}},
+        {'tick': 3 * RES, 'frets': [2, 3], 'sustain': 0, 'slide': {'id': 2, 'role': 'end'}},  # turned into a chord
+        {'tick': 4 * RES, 'frets': [1], 'sustain': 0, 'slide': {'role': 'start'}},            # no id, no partner
+    ]
+    chart = serialize_chart({**_grid(), 'sections': []}, {'ExpertSingle': {'lanes': lanes}}, 'song', RES)
+    assert 'E slide' not in chart and 'SlideMeta' not in chart
+    assert len(parse_chart(chart).sections['ExpertSingle']) == 6
+
+
+def test_guitar_lanes_thins_a_wall_of_sixteenths_to_a_playable_density():
+    quant = _quantized([45, 45, 47, 45] * 120, step=RES // 4)  # 8 notes/s for 60 s
+    up = {'grid': _grid(120), 'quantized': quant}
+    out = lanes_guitar.run_guitar_lanes(None, up, {}, _noop)['lanes']
+    times = [ev['tick'] / RES * BEAT_S for ev in out]
+    assert _max_in_span(times, 10.0) <= 55 and _max_in_span(times, 30.0) <= 120
+    assert 200 <= len(out) <= 245
+    assert len(lanes_guitar.run_guitar_lanes(None, up, {'max_notes': 100}, _noop)['lanes']) <= 100
+    uncapped = lanes_guitar.run_guitar_lanes(None, up, {'max_nps': 0, 'max_peak_nps': 0, 'max_notes': 0}, _noop)
+    assert len(uncapped['lanes']) == 480
+
+
+def test_guitar_lanes_holds_and_slides_a_ringing_line():
+    # Quarter notes walking over three pitches, each ringing into the next.
+    quant = _quantized([45, 47, 49, 47] * 16, step=RES, duration_s=0.5)
+    out = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(16), 'quantized': quant}, {}, _noop)['lanes']
+    assert len(out) == 64
+    slides = [ev for ev in out if (ev.get('slide') or {}).get('role') in ('start', 'middle')]
+    holds = [ev for ev in out if ev['sustain'] >= RES // 2]
+    assert len(slides) == 10                      # 16 % of the notes
+    assert len(holds) == len(out) - len(slides)   # every other note rings into the next and is held
+    assert all(ev['sustain'] == RES - RES // 4 for ev in holds if ev is not out[-1])
+    assert not any(ev['sustain'] for ev in slides)
+    assert all(ev['ring'] == RES for ev in out)
+
+
 # ── guitar-reduction ─────────────────────────────────────────────────────
 
 
@@ -336,3 +534,24 @@ def test_auto_preset_resolves_per_stem():
     assert drums is not None and drums['resolves_to'].startswith('drums-v')
     assert any(p['name'] == drums['resolves_to'] and 'drums' in p['stems'] for p in BUILTIN_PRESETS)
     assert drums['generation']['lanes_expert']['engine'] == 'drum-gm'
+
+
+def test_guitar_reduction_caps_density_and_reholds_the_notes_it_keeps():
+    # Expert: 8th notes at 120 BPM for 60 s, each ringing two beats but cut short by the next note.
+    lanes = [{'tick': i * (RES // 2), 'frets': [(i // 8) % 5], 'sustain': 0, 'ring': 2 * RES, 'midi': 45 + (i // 8) % 5,
+              'velocity': 0.7} for i in range(240)]
+    up = {'grid': _grid(30), 'lanes_filtered': {'lanes': lanes}}
+    out = difficulty_guitar.run_guitar_reduction(None, up, {}, _noop)['by_difficulty']
+    caps = {'hard': (38, 84), 'medium': (24, 54), 'easy': (13, 30)}
+    for diff, (burst, sustained) in caps.items():
+        evs = out[diff]['lanes']
+        times = [e['tick'] / RES * BEAT_S for e in evs]
+        assert _max_in_span(times, 10.0) <= burst and _max_in_span(times, 30.0) <= sustained
+        held = [e for e in evs if e['sustain'] >= RES // 2]
+        assert len(held) >= 0.2 * len(evs)
+        for a, b in zip(evs, evs[1:]):
+            assert a['tick'] + a['sustain'] < b['tick']
+            if (a.get('slide') or {}).get('role') in ('start', 'middle'):
+                assert a['sustain'] == 0 and b['slide']['id'] == a['slide']['id']
+    assert len(out['hard']['lanes']) > len(out['medium']['lanes']) > len(out['easy']['lanes'])
+    assert all(len(v['lanes']) <= 900 for v in out.values())

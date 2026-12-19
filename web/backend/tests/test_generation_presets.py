@@ -121,6 +121,9 @@ def test_stem_list_leads_with_the_auto_preset(client: TestClient):
     guitar = client.get('/api/generation-presets?stem=guitar').json()
     assert guitar[0]['name'] == 'auto' and guitar[0]['resolves_to'] == 'guitar-v1'
     assert 'guitar-v1' in _names(guitar)
+    # The lead-over-rhythm variant is offered but never what `auto` picks.
+    lead = next(p for p in guitar if p['name'] == 'guitar-lead-v1')
+    assert lead['generation']['pitches'] == {'engine': 'harmonic-cluster', 'params': {'voice': 'top'}}
     drums = client.get('/api/generation-presets?stem=drums').json()
     assert drums[0]['name'] == 'auto' and drums[0]['resolves_to'].startswith('drums-v')
     # The unfiltered list (presets page) has no stem to resolve `auto` for.

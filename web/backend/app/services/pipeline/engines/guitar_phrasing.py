@@ -1,0 +1,242 @@
+"""Phrasing rules shared by `guitar-lanes` (Expert) and `guitar-reduction`
+(Hard / Medium / Easy): how many notes a level may carry, which notes are
+held, and which pairs are joined by a slide.
+
+density  A plastic-guitar chart is capped by the hand, not by the recording.
+         Each level has a sustained cap (notes per second over any 30 s), a
+         burst cap (over any 10 s) and an absolute note count. The numbers
+         sit at or just under the medians of the charts the game ships
+         (Expert 3.8 notes/s, Hard 2.9, Medium 1.7, Easy 1.0), and no level
+         goes over 900 notes. Notes are admitted best first, so what is left
+         of a wall of strumming is its accents and its changes of pitch.
+holds    The game's own charts hold far more notes than the imported ones
+         (a quarter to a third of the notes, against 3–8 %). A note with
+         room after it is held until just before the next note when the
+         guitar keeps sounding through that room: either the note itself
+         rings (`ring`), or the playing carries on in notes this level has
+         dropped (`sound`). A note that rings on its own is always held;
+         the others fill the chart up to `hold_share`.
+slides   `E slide <fret>` joins a note to the next one. The game's own
+         charts put one on about 15 % of the notes: single notes a lane or
+         two apart, half a beat to two beats apart, ideally ringing into
+         each other. Runs of slides form one chain; the chain is written
+         the way the Studio editor writes it (see `serialize.py`).
+"""
+from __future__ import annotations
+
+import bisect
+from typing import Any
+
+
+DENSITY_WINDOWS_S = (('max_peak_nps', 10.0), ('max_nps', 30.0))
+
+DEFAULT_DENSITY: dict[str, dict[str, Any]] = {
+    'expert': {'max_nps': 4.0, 'max_peak_nps': 5.5, 'max_notes': 900},
+    'hard': {'max_nps': 2.8, 'max_peak_nps': 3.8, 'max_notes': 900},
+    'medium': {'max_nps': 1.8, 'max_peak_nps': 2.4, 'max_notes': 900},
+    'easy': {'max_nps': 1.0, 'max_peak_nps': 1.3, 'max_notes': 900},
+}
+
+DEFAULT_HOLDS: dict[str, float] = {
+    'hold_min_gap_beats': 0.75, 'hold_keep_gap_beats': 0.25, 'hold_ring_ratio': 0.5, 'hold_min_beats': 0.5,
+    'hold_share': 0.3,
+}
+
+SOUND_CAP_BEATS = 8
+
+DEFAULT_SLIDES: dict[str, float] = {
+    'slide_share': 0.16, 'slide_min_gap_beats': 0.5, 'slide_max_gap_beats': 2.0,
+    'slide_max_lane_step': 2, 'slide_max_chain': 3,
+}
+
+
+def note_importance(weight: int, velocity: float | None, held: bool, phrase_start: bool, moves: bool) -> float:
+    """Which notes survive thinning: the beat first, then loudness, then the
+    notes that change pitch (the line the ear follows), holds and phrase starts."""
+    return (10.0 * weight + 3.0 * (float(velocity) if velocity is not None else 0.5)
+            + (4.0 if moves else 0.0) + (2.0 if held else 0.0) + (1.0 if phrase_start else 0.0))
+
+
+def _fits(kept_times: list[float], pos: int, t: float, window_s: float, limit: int) -> bool:
+    """True when a note at `t` (to be inserted at `pos`) leaves no `limit + 1`
+    kept notes inside any span shorter than `window_s`."""
+    around = kept_times[max(0, pos - limit):pos] + [t] + kept_times[pos:pos + limit]
+    return all(around[j + limit] - around[j] >= window_s for j in range(len(around) - limit))
+
+
+def _select(ticks: list[int], times: list[float], order: list[int], gap_ticks: int, gap_s: float,
+            windows: list[tuple[float, int]]) -> list[int]:
+    kept: list[int] = []  # indices, sorted by tick
+    kept_ticks: list[int] = []
+    kept_times: list[float] = []
+    for i in order:
+        pos = bisect.bisect_left(kept_ticks, ticks[i])
+        ok = True
+        for j in (pos - 1, pos):
+            if 0 <= j < len(kept):
+                k = kept[j]
+                if abs(ticks[k] - ticks[i]) < gap_ticks or abs(times[k] - times[i]) < gap_s - 1e-6:
+                    ok = False
+                    break
+        if ok and all(_fits(kept_times, pos, times[i], w, limit) for w, limit in windows):
+            kept.insert(pos, i)
+            kept_ticks.insert(pos, ticks[i])
+            kept_times.insert(pos, times[i])
+    return kept
+
+
+def select_notes(ticks: list[int], times: list[float], scores: list[float], gap_ticks: int = 0, gap_s: float = 0.0,
+                 max_nps: float = 0.0, max_peak_nps: float = 0.0, max_notes: int = 0) -> list[int]:
+    """Indices of the notes kept, in tick order: best score first, never
+    closer than the gap to a note already kept, never more than the density
+    caps allow (0 = no cap). `ticks` and `times` must be ascending."""
+    order = sorted(range(len(ticks)), key=lambda i: (-scores[i], ticks[i]))
+    caps = {'max_nps': float(max_nps or 0.0), 'max_peak_nps': float(max_peak_nps or 0.0)}
+    scale = 1.0
+    kept: list[int] = []
+    for _ in range(4):
+        windows = [(w, max(1, int(caps[name] * scale * w))) for name, w in DENSITY_WINDOWS_S if caps[name] > 0]
+        kept = _select(ticks, times, order, gap_ticks, gap_s, windows)
+        if not max_notes or len(kept) <= max_notes or not windows:
+            break
+        scale *= 0.97 * max_notes / len(kept)
+    if max_notes and len(kept) > max_notes:
+        best = set(sorted(kept, key=lambda i: (-scores[i], ticks[i]))[:max_notes])
+        kept = [i for i in kept if i in best]
+    return kept
+
+
+def hold_ticks(ring_ticks: int, gap_ticks: int | None, resolution: int, params: dict[str, Any] | None = None) -> int:
+    """Sustain length for a note that rings `ring_ticks` and has `gap_ticks`
+    before the next note (None: last note of the chart). 0 = no hold."""
+    p = {**DEFAULT_HOLDS, **{k: v for k, v in (params or {}).items() if k in DEFAULT_HOLDS and v is not None}}
+    step = max(1, resolution // 4)
+    keep = max(1, int(round(float(p['hold_keep_gap_beats']) * resolution)))  # a hold never touches the next note
+    long_gap = 2 * resolution
+    if gap_ticks is None:
+        length = min(int(ring_ticks), 2 * long_gap) if ring_ticks >= resolution else 0
+    elif gap_ticks < float(p['hold_min_gap_beats']) * resolution:
+        return 0
+    elif ring_ticks < float(p['hold_ring_ratio']) * min(gap_ticks, long_gap):
+        return 0  # the note died early: a stab, not a hold
+    elif gap_ticks <= long_gap:
+        length = gap_ticks - keep
+    else:
+        length = min(gap_ticks - keep, max(int(ring_ticks), long_gap - keep))
+    length = (length // step) * step
+    return int(length) if length >= float(p['hold_min_beats']) * resolution else 0
+
+
+def sounding_ticks(ticks: list[int], rings: list[int], resolution: int) -> list[int]:
+    """How long the guitar keeps sounding from each note, in ticks: its own
+    ring, carried on through the following notes for as long as each one
+    rings into the next (capped at `SOUND_CAP_BEATS`)."""
+    n = len(ticks)
+    out = [0] * n
+    cap = SOUND_CAP_BEATS * resolution
+    for i in range(n - 1, -1, -1):
+        out[i] = int(rings[i])
+        if i + 1 < n:
+            gap = ticks[i + 1] - ticks[i]
+            if rings[i] >= 0.8 * gap:
+                out[i] = min(cap, gap + out[i + 1])
+    return out
+
+
+def apply_holds(events: list[dict], resolution: int, params: dict[str, Any] | None = None) -> int:
+    """Set `sustain` on `events` (one per tick, ascending, each with `ring`
+    and optionally `sound`) and return how many are held. A note that rings
+    through its room on its own is always held; notes whose room is only
+    filled by playing this level dropped are added, longest first, until
+    `hold_share` of the notes are held. Notes that carry a slide are left
+    alone: the chart format has no sustain for them."""
+    share = float((params or {}).get('hold_share', DEFAULT_HOLDS['hold_share']) or 0.0)
+    n = len(events)
+    candidates = []
+    for i, ev in enumerate(events):
+        ev['sustain'] = 0
+        if (ev.get('slide') or {}).get('role') in ('start', 'middle'):
+            continue
+        room = int(events[i + 1]['tick']) - int(ev['tick']) if i + 1 < n else None
+        own = int(ev.get('ring') or 0)
+        own_length = hold_ticks(own, room, resolution, params)
+        length = own_length or hold_ticks(int(ev.get('sound') or own), room, resolution, params)
+        if length <= 0:
+            continue
+        rings = min(1.0, own / (room if room is not None else length))
+        score = 2.0 * rings + 0.25 * min(4.0, length / resolution)
+        candidates.append((0 if own_length else 1, -score, i, length))
+    budget = n if share >= 1.0 else int(round(share * n))
+    sure = [c for c in candidates if c[0] == 0]
+    held = sure + sorted(c for c in candidates if c[0] == 1)[:max(0, budget - len(sure))]
+    for _tier, _neg, i, length in held:
+        events[i]['sustain'] = length
+    return len(held)
+
+
+def _slide_score(a: dict, b: dict, gap: int, resolution: int) -> float:
+    ring = a.get('ring')
+    legato = min(1.0, float(ring) / gap) if ring else 0.0
+    score = 2.0 * legato - 0.3 * gap / resolution
+    if abs(b['frets'][0] - a['frets'][0]) == 1:
+        score += 0.5
+    if a.get('midi') is not None and b.get('midi') is not None and 1 <= abs(int(b['midi']) - int(a['midi'])) <= 4:
+        score += 1.0
+    if a.get('velocity') is not None and b.get('velocity') is not None and float(b['velocity']) < float(a['velocity']):
+        score += 1.0  # a slid-into note has a softer attack than a picked one
+    return score
+
+
+def mark_slides(events: list[dict], resolution: int, params: dict[str, Any] | None = None) -> int:
+    """Tag `events` (one per tick, ascending) in place with
+    `slide = {'id', 'role'}` (`start` / `middle` / `end`) and return how many
+    notes carry a slide. A slide start or middle cannot hold (the chart
+    format has no sustain for it), so its sustain is cleared; call
+    `apply_holds` afterwards."""
+    p = {**DEFAULT_SLIDES, **{k: v for k, v in (params or {}).items() if k in DEFAULT_SLIDES and v is not None}}
+    for ev in events:
+        ev.pop('slide', None)
+    n = len(events)
+    budget = int(float(p['slide_share']) * n)
+    if budget <= 0 or n < 2:
+        return 0
+    lo, hi = float(p['slide_min_gap_beats']) * resolution, float(p['slide_max_gap_beats']) * resolution
+    max_step, max_chain = int(p['slide_max_lane_step']), int(p['slide_max_chain'])
+    candidates = []
+    for i in range(n - 1):
+        a, b = events[i], events[i + 1]
+        gap = int(b['tick']) - int(a['tick'])
+        if gap <= 0 or len(a['frets']) != 1 or len(b['frets']) != 1 or not lo <= gap <= hi:
+            continue
+        if not 1 <= abs(b['frets'][0] - a['frets'][0]) <= max_step:
+            continue
+        candidates.append((-_slide_score(a, b, gap, resolution), i))
+    carries = [False] * n  # carries[i]: note i slides into note i + 1
+    count = 0
+    for _neg, i in sorted(candidates):
+        if count >= budget:
+            break
+        run = 1
+        j = i - 1
+        while j >= 0 and carries[j]:
+            run, j = run + 1, j - 1
+        j = i + 1
+        while j < n and carries[j]:
+            run, j = run + 1, j + 1
+        if run > max_chain:
+            continue
+        carries[i] = True
+        count += 1
+    slide_id = 0
+    for i in range(n - 1):
+        if not carries[i]:
+            continue
+        if i == 0 or not carries[i - 1]:
+            slide_id += 1
+            events[i]['slide'] = {'id': slide_id, 'role': 'start'}
+        else:
+            events[i]['slide'] = {'id': slide_id, 'role': 'middle'}
+        events[i]['sustain'] = 0
+        if not carries[i + 1]:
+            events[i + 1]['slide'] = {'id': slide_id, 'role': 'end'}
+    return count

@@ -107,6 +107,28 @@ def _clamp_drum_lanes(lanes: list[int]) -> list[int]:
     return out
 
 
+def _valid_slides(events: list[dict]) -> dict[int, dict[str, Any]]:
+    """`{tick: slide}` for the slide chains in `events` that can still be
+    written: every member a single note, consecutive members on different
+    lanes, one start, one end. A filter that re-lanes notes after
+    `mark_slides` (or a hand edit) can break a chain; a broken chain is
+    dropped whole and its notes are written as plain notes."""
+    chains: dict[Any, list[dict]] = {}
+    for ev in sorted((e for e in events if isinstance(e.get('slide'), dict)), key=lambda e: int(e['tick'])):
+        chains.setdefault(ev['slide'].get('id'), []).append(ev)
+    out: dict[int, dict[str, Any]] = {}
+    for slide_id, chain in chains.items():
+        roles = [ev['slide'].get('role') for ev in chain]
+        ticks = [int(ev['tick']) for ev in chain]
+        ok = (slide_id is not None and len(chain) >= 2 and len(set(ticks)) == len(ticks)
+              and roles == ['start'] + ['middle'] * (len(chain) - 2) + ['end']
+              and all(len(ev['frets']) == 1 for ev in chain)
+              and all(a['frets'][0] != b['frets'][0] for a, b in zip(chain, chain[1:])))
+        if ok:
+            out.update({tick: ev['slide'] for tick, ev in zip(ticks, chain)})
+    return out
+
+
 def _serialize_difficulty(section_name: str, lanes_payload: dict[str, Any],
                           collapse_wide: bool = True, drums: bool = False) -> str:
     lanes = lanes_payload.get('lanes', [])
@@ -114,27 +136,43 @@ def _serialize_difficulty(section_name: str, lanes_payload: dict[str, Any],
     # several events on one tick, and only the union tells us the true chord.
     frets_by_tick: dict[int, set[int]] = {}
     sustain_by_tick: dict[int, int] = {}
+    slide_by_tick: dict[int, dict[str, Any]] = {} if drums else _valid_slides(lanes)
     for ev in lanes:
         tick = int(ev['tick'])
         sustain = int(ev.get('sustain', 0))
         frets_by_tick.setdefault(tick, set()).update(ev['frets'])
         sustain_by_tick[tick] = max(sustain_by_tick.get(tick, 0), sustain)
     rows = []
+    meta = []
     for tick, frets in frets_by_tick.items():
         sustain = sustain_by_tick[tick]
         if drums:
             # Drums never sustain; emit pad + cymbal modifier per lane.
             for lane in _clamp_drum_lanes(list(frets)):
                 pad, modifier = DRUM_LANE_EMIT[lane]
-                rows.append((tick, pad, f'N {pad} 0'))
+                rows.append((tick, pad, 0, f'N {pad} 0'))
                 if modifier is not None:
-                    rows.append((tick, modifier, f'N {modifier} 0'))
+                    rows.append((tick, modifier, 0, f'N {modifier} 0'))
             continue
+        # Slides, written the way the Studio editor writes them (chart/chartio.ts):
+        # start -> `E slide` only, middle -> `N <fret> 0` + `E slide`, end -> a plain note.
+        role = (slide_by_tick.get(tick) or {}).get('role')
+        length = 0 if role == 'middle' else sustain
         for fret in _clamp_frets(list(frets), collapse_wide):
-            rows.append((tick, fret, f'N {fret} {sustain}'))
+            if role != 'start':
+                rows.append((tick, fret, 0, f'N {fret} {length}'))
+            if role in ('start', 'middle'):
+                rows.append((tick, fret, 1, f'E slide {fret}'))
+            if role:
+                meta.append((tick, fret, int(slide_by_tick[tick]['id'])))
     rows.sort()
-    body = '\n'.join(f'  {tick} = {expr}' for tick, _f, expr in rows) or '  '
-    return f'[{section_name}]\n{{\n{body}\n}}\n'
+    body = '\n'.join(f'  {tick} = {expr}' for tick, _f, _o, expr in rows) or '  '
+    out = f'[{section_name}]\n{{\n{body}\n}}\n'
+    if meta:
+        # Sidecar the editor reads to regroup the slides exactly; the game ignores it.
+        meta_body = '\n'.join(f'  {tick} = SL {fret} {sid}' for tick, fret, sid in sorted(meta))
+        out += f'[SlideMeta_{section_name}]\n{{\n{meta_body}\n}}\n'
+    return out
 
 
 def serialize_chart(

@@ -55,6 +55,15 @@ _PARAMS_SCHEMA = {
                      'label': 'A note gone within this time is a muted strum: it keeps the previous pitch (ms)'},
     'sustain_decay': {'type': 'number', 'min': 0.05, 'max': 0.9, 'step': 0.05, 'default': 0.3,
                       'label': 'A note has ended when its level falls to this fraction of its peak'},
+    'voice': {'type': 'enum', 'options': ['root', 'top'], 'default': 'root',
+              'label': 'Which line to follow: root = the chord root; top = the higher guitar over a rhythm guitar'},
+    'top_min_midi': {'type': 'number', 'min': 48, 'max': 76, 'step': 1, 'default': 60,
+                     'label': 'voice = top: lowest pitch that counts as the higher line (MIDI; 60 = middle C)'},
+    'top_share': {'type': 'number', 'min': 0.1, 'max': 1.0, 'step': 0.05, 'default': 0.5,
+                  'label': 'voice = top: a note belongs to the higher line when its new upper note is this strong '
+                           'vs the strongest new note'},
+    'rhythm_duck': {'type': 'number', 'min': 0.0, 'max': 1.0, 'step': 0.05, 'default': 0.5,
+                    'label': 'voice = top: loudness factor for strums with no upper note (they are thinned first)'},
 }
 
 _SR = 22050
@@ -63,6 +72,7 @@ _BPO = 36  # three bins per semitone
 _OCTAVES = 6
 _MIDI_LOW = 39.0  # MIDI pitch of CQT bin 0 (one semitone under a guitar's low E)
 _MAX_CLUSTER_NOTES = 4000
+_TOP_CLUSTER_BASE = 100000  # cluster ids of the higher line (voice = top) start here
 
 
 def _now() -> str:
@@ -163,6 +173,87 @@ def cluster_spectra(spectra: np.ndarray, distance: float) -> np.ndarray:
     return labels
 
 
+def attack_spectra(cqt: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """Per onset: what is newly struck — the spectrum just after the onset
+    minus the spectrum just before it, floored at zero."""
+    n_frames = cqt.shape[1]
+    frame_s = _HOP / _SR
+    out = np.zeros((len(times), cqt.shape[0]), dtype=np.float64)
+    for i, t in enumerate(times):
+        if t >= n_frames * frame_s:
+            continue  # past the end of the audio: nothing is struck
+        a = min(n_frames - 1, int(round((t + 0.015) / frame_s)))
+        b = min(n_frames, a + 8)
+        p1 = max(0, int(round((t - 0.015) / frame_s)))
+        p0 = max(0, p1 - 7)
+        post = cqt[:, a:b].mean(axis=1)
+        pre = cqt[:, p0:p1].mean(axis=1) if p1 > p0 else 0.0
+        out[i] = np.maximum(0.0, post - pre)
+    return out
+
+
+def follow_top_voice(cqt: np.ndarray, times: np.ndarray, notes: list[dict[str, Any]],
+                     params: dict[str, Any]) -> int:
+    """Re-pitch `notes` in place to the higher of two guitars in one stem.
+
+    A stem with a rhythm guitar and a riff over it gives `root_pitch` nothing
+    but chord roots: the riff's notes are tones of the chord under them, so
+    every note of a bar lands in one cluster. Here each onset is asked what
+    was *newly struck* at or above `top_min_midi`, with a note discounted when
+    it is an overtone (octave, twelfth, double octave) of a stronger lower
+    one. An onset whose new upper note is at least `top_share` as strong as
+    its strongest new note belongs to the higher line; those are clustered on
+    their upper spectrum and take the cluster's strongest pitch. A strum with
+    no upper note keeps the line's last pitch and is made quieter
+    (`rhythm_duck`), so the density cap drops it before a riff note.
+
+    Only for stems that hold such a second, higher guitar: on a single guitar
+    playing below `top_min_midi` this follows overtones. Returns how many
+    notes belong to the higher line; under 8 the notes are left as they are.
+    """
+    if len(times) == 0:
+        return 0
+    bps = _BPO // 12
+    floor = float(params.get('top_min_midi', 60))
+    split = int(np.clip(round((floor - _MIDI_LOW) * bps), 0, cqt.shape[0] - bps))
+    sal = np.array([harmonic_salience(a) for a in attack_spectra(cqt, times)])
+    guarded = sal.copy()
+    for semis in (12, 19, 24):
+        shift = semis * bps
+        lower = np.zeros_like(sal)
+        lower[:, shift:] = sal[:, :-shift]
+        guarded = np.where(lower > sal, guarded * 0.2, guarded)
+    upper = guarded[:, split:]
+    upper = upper[:, :(upper.shape[1] // bps) * bps]
+    strongest = guarded.max(axis=1)
+    share = np.divide(upper.max(axis=1), strongest, out=np.zeros(len(times)), where=strongest > 0)
+    in_line = (strongest > 0) & (share >= float(params.get('top_share', 0.5)))
+    idx = np.nonzero(in_line)[0]
+    if len(idx) < 8:
+        return 0
+    labels = cluster_spectra(upper[idx], float(params.get('cluster_distance', 0.10)))
+    pitch: dict[int, int] = {}
+    for lab in np.unique(labels):
+        mean = upper[idx][labels == lab].mean(axis=0)
+        pitch[int(lab)] = int(np.clip(round(_MIDI_LOW + (split + int(np.argmax(mean))) / bps), 21, 108))
+    duck = float(np.clip(float(params.get('rhythm_duck', 0.5)), 0.0, 1.0))
+    line = {int(i): int(lab) for i, lab in zip(idx, labels)}
+    held, held_cluster = pitch[int(labels[0])], _TOP_CLUSTER_BASE + int(labels[0])
+    for i, note in enumerate(notes):
+        if i in line:
+            held, held_cluster = pitch[line[i]], _TOP_CLUSTER_BASE + line[i]
+            note['ghost'] = False
+            note['voice'] = 'top'
+        else:
+            note['velocity'] = float(note['velocity']) * duck
+            note['voice'] = 'rhythm'
+        note['cluster'] = held_cluster
+        note['dominant_midi'] = held
+        note['dominant_confidence'] = float(min(1.0, share[i]))
+        note['all_pitches_midi'] = [held]
+    return len(idx)
+
+
 def analyse_notes(y: np.ndarray, sr: int, times: np.ndarray, params: dict[str, Any]) -> list[dict[str, Any]]:
     cqt = cqt_magnitude(y, sr)
     spectra, levels, durations = note_features(
@@ -210,6 +301,8 @@ def analyse_notes(y: np.ndarray, sr: int, times: np.ndarray, params: dict[str, A
         elif entry['dominant_midi'] is None and nxt is not None and nxt[0] is not None:
             entry['dominant_midi'], entry['dominant_confidence'], entry['cluster'] = nxt
             entry['all_pitches_midi'] = [nxt[0]]
+    if params.get('voice') == 'top' and out:
+        follow_top_voice(cqt, np.asarray(times, dtype=np.float64), out, params)
     return out
 
 
