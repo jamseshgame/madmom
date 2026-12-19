@@ -10,6 +10,18 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.19.0',
+    date: '2026-12-18',
+    summary:
+      'Guitar beatmaps that are playable straight out of Generate. The old default (v1) missed most notes on distorted guitar, had no beat-anchored grid and scattered notes across lanes; the new guitar-v1 preset replaces each of those steps and is now what Generate uses by default for guitar, bass, keys and vocals. Measured against three Harmonix guitar charts, Expert note-timing F1 went from 0.62 / 0.83 / 0.15 to 0.83 / 0.95 / 0.94 on the original stems, and from 0.52 / 0.73 / 0.25 to 0.72 / 0.81 / 0.85 on stems separated from the mix.',
+    entries: [
+      { kind: 'added', text: 'guitar-v1 preset: beat-anchored grid (madmom-downbeat), neural onset detection gated by metric position (onset-cnn), chord-aware pitch so a held chord is one pitch instead of a jitter of chord tones (harmonic-cluster), lanes that hold while the chord holds and move the way the pitch moves with no jumps over two lanes (guitar-lanes), accent chords on every fourth note of a phrase as hand-made charts do, and Hard / Medium / Easy reduced to 8ths / beats / half notes on 5 / 4 / 3 lanes (guitar-reduction).' },
+      { kind: 'added', text: 'Preset "auto" at the top of the Generate modal: picks the recommended preset for the stem — drums-v3 for drums (drums-v2 when the ADTOF model is not installed), guitar-v1 for everything else. The beatmap records the preset it resolved to.' },
+      { kind: 'changed', text: 'Generate defaults to "auto" instead of v1. A browser that still had the untouched v1 default is switched once; any selection you made yourself is kept, and v1–v14 remain available.' },
+      { kind: 'changed', text: 'Known limits of guitar-v1: a separated stem with another instrument bleeding through at full level gets extra notes; which lane a riff sits on is a charter\'s choice and will differ from a hand-made chart even when the shape matches; sustains are only placed on notes that ring for a beat or more.' },
+    ],
+  },
+  {
     version: '1.18.2',
     date: '2026-12-14',
     summary:

@@ -28,6 +28,16 @@ _STAGE_KEYS = ('onsets', 'pitches', 'quantized', 'lanes_expert', 'lanes_filtered
 # Presets that pre-date these keys keep working unchanged.
 _OPTIONAL_STAGE_KEYS = ('grid', 'difficulty')
 
+# Name of the built-in one-shot guitar preset (what `auto` resolves to for
+# every pitched stem).
+GUITAR_PRESET = 'guitar-v1'
+
+# `auto` is the picker's default entry. It is not stored anywhere: the list
+# endpoint synthesises it per stem as a copy of the preset that charts that
+# stem best, so one saved selection ("auto") does the right thing whichever
+# stem's Generate button is pressed.
+AUTO_PRESET = 'auto'
+
 
 def _presets_path() -> Path:
     return Path(settings.upload_dir) / 'generation_presets.json'
@@ -331,6 +341,25 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
             'difficulty': {'engine': 'drum-class-removal', 'params': {}},
         },
     },
+    {
+        # The one-shot guitar column. Universal (no `stems` filter) like the
+        # other pitched presets: stem names are free-form, and the same
+        # engines chart a bass, keys or "other" stem as a five-lane part.
+        'name': GUITAR_PRESET,
+        'description': 'One-shot guitar (also bass / keys): beat-anchored grid, madmom CNN onsets gated on the '
+                       'grid, one pitch per kind of note (harmonic clustering), pitch-rank lanes with accent '
+                       'chords and sustains, Hard/Medium/Easy as 8ths / beats / half notes',
+        'builtin': True,
+        'generation': {
+            'grid': {'engine': 'madmom-downbeat', 'params': {}},
+            'onsets': {'engine': 'onset-cnn', 'params': {}},
+            'pitches': {'engine': 'harmonic-cluster', 'params': {}},
+            'quantized': {'engine': 'nearest-grid', 'params': {'max_division': 16}},
+            'lanes_expert': {'engine': 'guitar-lanes', 'params': {}},
+            'lanes_filtered': {'engine': 'identity', 'params': {}},
+            'difficulty': {'engine': 'guitar-reduction', 'params': {}},
+        },
+    },
 ]
 
 
@@ -371,7 +400,36 @@ async def list_presets(stem: str | None = Query(default=None)) -> list[dict[str,
     all_presets = list(BUILTIN_PRESETS) + _load_user_presets()
     if stem is None:
         return all_presets
-    return [p for p in all_presets if not p.get('stems') or stem in p['stems']]
+    applicable = [p for p in all_presets if not p.get('stems') or stem in p['stems']]
+    auto = auto_preset_for(stem)
+    return ([auto] if auto else []) + applicable
+
+
+def recommended_preset_name(stem: str) -> str:
+    """The built-in preset that charts `stem` best out of the box."""
+    if stem == 'drums':
+        # drums-v3 needs the optional adtof-pytorch package; drums-v2 is the
+        # dependency-free fallback.
+        import importlib.util
+        return 'drums-v3 — ADTOF model' if importlib.util.find_spec('adtof_pytorch') is not None else 'drums-v2'
+    return GUITAR_PRESET
+
+
+def auto_preset_for(stem: str) -> dict[str, Any] | None:
+    """The synthetic `auto` preset for a stem: the recommended preset's
+    settings under the fixed name `auto`, with `resolves_to` naming the
+    preset it stands for (recorded on the beatmap instead of "auto")."""
+    target_name = recommended_preset_name(stem)
+    target = next((p for p in BUILTIN_PRESETS if p['name'] == target_name), None)
+    if target is None:
+        return None
+    return {
+        'name': AUTO_PRESET,
+        'description': f'Best preset for this stem (currently {target_name})',
+        'builtin': True,
+        'resolves_to': target_name,
+        'generation': target['generation'],
+    }
 
 
 @router.post('')
@@ -380,7 +438,7 @@ async def save_preset(body: dict = Body(...)) -> dict[str, Any]:
     name = str(body.get('name', '')).strip()
     if not name:
         raise HTTPException(400, '`name` is required')
-    if any(p['name'] == name for p in BUILTIN_PRESETS):
+    if name == AUTO_PRESET or any(p['name'] == name for p in BUILTIN_PRESETS):
         raise HTTPException(409, f'`{name}` is a built-in preset and cannot be overwritten')
 
     generation = _validate_generation(body.get('generation'))
@@ -413,7 +471,7 @@ async def save_preset(body: dict = Body(...)) -> dict[str, Any]:
 
 @router.delete('/{name}')
 async def delete_preset(name: str) -> dict[str, str]:
-    if any(p['name'] == name for p in BUILTIN_PRESETS):
+    if name == AUTO_PRESET or any(p['name'] == name for p in BUILTIN_PRESETS):
         raise HTTPException(409, f'`{name}` is a built-in preset and cannot be deleted')
     presets = _load_user_presets()
     before = len(presets)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ParamControl } from './ParamControl'
 import type { EngineSpec } from '../../api/pipelineClient'
 import {
+  AUTO_PRESET,
   GENERATION_STAGE_LABELS,
   presetToGeneration,
   type GenerationPreset,
@@ -148,20 +149,26 @@ export default function GenerationSettings(props: GenerationSettingsProps) {
 
   // When presets load (or refresh after save/delete), drop any stored
   // selections that no longer exist. If that empties the selection, snap to
-  // v1 so the engine cards have something honest to render — and overwrite
+  // `auto` (the best preset for this stem; v1 on a backend without it) so the
+  // engine cards have something honest to render — and overwrite
   // `generation` to match so the dropdown label and the cards agree.
   // Empty-string ('Custom') entries are always valid and pass through.
+  // `auto` means something different per stem, so while it is the sole pick
+  // the cards are re-synced to it every time the preset list (re)loads.
   useEffect(() => {
     if (presets.length === 0) return
     const valid = selected.filter((n) => n === '' || presets.find((p) => p.name === n))
     if (valid.length === 0) {
-      const v1 = presets.find((p) => p.name === 'v1')
-      if (v1) {
-        setSelected(['v1'])
-        onGenerationChange(presetToGeneration(v1))
+      const fallback = presets.find((p) => p.name === AUTO_PRESET) ?? presets.find((p) => p.name === 'v1')
+      if (fallback) {
+        setSelected([fallback.name])
+        onGenerationChange(presetToGeneration(fallback))
       }
     } else if (valid.length !== selected.length) {
       setSelected(valid)
+    } else if (valid.length === 1 && valid[0] === AUTO_PRESET) {
+      const auto = presets.find((p) => p.name === AUTO_PRESET)
+      if (auto) onGenerationChange(presetToGeneration(auto))
     }
     // setSelected and onGenerationChange are stable parent setters —
     // omitted intentionally so the effect only re-runs on presets/selected.
