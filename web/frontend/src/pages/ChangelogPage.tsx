@@ -10,6 +10,17 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.20.1',
+    date: '2026-12-19',
+    summary:
+      'Generated guitar charts had far too many holds and slides: about half the notes on Hard were one or the other. Both are now set a little above what the charts in the game have.',
+    entries: [
+      { kind: 'fixed', text: 'guitar-v1 and guitar-lead-v1 holds: at most 10 % of the notes of a difficulty are held (was 30 %), a held note needs a full beat of room (was three quarters) and a hold is at least three quarters of a beat long (was half). The notes that ring longest are held first. For comparison, the charts in the game hold 3 % of their notes on Hard (7 % at the upper quartile).' },
+      { kind: 'fixed', text: 'guitar-v1 and guitar-lead-v1 slides: 10 % of the notes slide into the next one (was 16 %), in line with the 11 % of the charts in the game.' },
+      { kind: 'changed', text: 'hold_share is now a hard cap; before, notes that rang on their own were held on top of it. Both amounts are parameters of guitar-lanes (Expert) and guitar-reduction (Hard / Medium / Easy) in the Chart Pipeline: hold_share and slide_share, 0 switches either off.' },
+    ],
+  },
+  {
     version: '1.20.0',
     date: '2026-12-19',
     summary:

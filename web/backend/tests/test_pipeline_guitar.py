@@ -286,9 +286,10 @@ def test_guitar_lanes_engine_emits_valid_events_with_about_a_quarter_chords():
 def test_guitar_lanes_sustains_long_ringing_notes_only():
     # Whole notes that ring for 1.5 s (3 beats) → sustained, ending before the next note.
     quant = _quantized([45, 50, 45, 50], step=4 * RES, duration_s=1.5)
-    out = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(), 'quantized': quant}, {}, _noop)
+    out = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(), 'quantized': quant}, {'hold_share': 1.0}, _noop)
     assert all(RES <= ev['sustain'] <= 4 * RES - RES // 4 for ev in out['lanes'])
-    short = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(), 'quantized': _quantized([45, 50, 45, 50])}, {}, _noop)
+    short = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(), 'quantized': _quantized([45, 50, 45, 50])},
+                                          {'hold_share': 1.0}, _noop)
     assert all(ev['sustain'] == 0 for ev in short['lanes'])
 
 
@@ -340,17 +341,27 @@ def test_sound_carries_on_through_notes_that_ring_into_each_other():
     assert sound == [2 * RES + RES // 4, RES + RES // 4, RES // 4, RES, RES // 2]
 
 
-def test_apply_holds_always_holds_ringing_notes_and_fills_up_to_the_share():
+def test_apply_holds_holds_at_most_the_share_ringing_notes_first():
     # Every fourth note rings on its own; the others only have room because the playing carries on.
     events = [{'tick': i * RES, 'frets': [0], 'sustain': 99, 'ring': RES if i % 4 == 1 else RES // 8,
                'sound': 4 * RES} for i in range(20)]
     events[1]['slide'] = {'id': 1, 'role': 'start'}
-    assert guitar_phrasing.apply_holds(events, RES) == 6  # 30 % of 20
+    events[19]['sound'] = events[19]['ring']  # nothing follows the last note to carry it on
+    assert guitar_phrasing.apply_holds(events, RES) == 2  # 10 % of 20
     held = [i for i, ev in enumerate(events) if ev['sustain']]
-    assert {5, 9, 13, 17} <= set(held) and 1 not in held  # the ringing ones, never a slide start
-    assert all(events[i]['sustain'] == RES - RES // 4 for i in held if i != 19)
-    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 1.0}) == 19
-    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 0}) == 4  # ringing notes are held regardless
+    assert set(held) < {5, 9, 13, 17}  # the ringing ones go first; never a slide start
+    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 0.3}) == 6
+    held = [i for i, ev in enumerate(events) if ev['sustain']]
+    assert {5, 9, 13, 17} <= set(held) and 1 not in held  # then notes the playing carries on from
+    assert all(events[i]['sustain'] == RES - RES // 4 for i in held)
+    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 1.0}) == 18
+    # With few holds to give out, a long note is held before a short one.
+    long_first = [{'tick': t, 'frets': [0], 'sustain': 0, 'ring': r} for t, r in
+                  ((0, RES), (RES, RES), (2 * RES, RES), (3 * RES, 4 * RES), (7 * RES, RES), (8 * RES, RES // 8))]
+    assert guitar_phrasing.apply_holds(long_first, RES, {'hold_share': 0.15}) == 1
+    assert long_first[3]['sustain'] == 4 * RES - RES // 4
+    assert guitar_phrasing.apply_holds(events, RES, {'hold_share': 0}) == 0
+    assert not any(ev['sustain'] for ev in events)
 
 
 def _line(lanes: list[int], step: int = RES, ring: int = RES) -> list[dict]:
@@ -358,11 +369,11 @@ def _line(lanes: list[int], step: int = RES, ring: int = RES) -> list[dict]:
             for i, lane in enumerate(lanes)]
 
 
-def test_mark_slides_joins_about_one_note_in_six_in_short_chains():
+def test_mark_slides_joins_one_note_in_ten_in_short_chains():
     events = _line([0, 1, 2, 1] * 25)
     events[10]['frets'] = [1, 2]  # a chord never slides
     count = guitar_phrasing.mark_slides(events, RES)
-    assert count == 16
+    assert count == 10
     roles = [(ev.get('slide') or {}).get('role') for ev in events]
     assert sum(1 for r in roles if r in ('start', 'middle')) == count
     assert roles[10] is None and roles[9] not in ('start', 'middle')  # neither from nor into the chord
@@ -443,8 +454,7 @@ def test_guitar_lanes_holds_and_slides_a_ringing_line():
     assert len(out) == 64
     slides = [ev for ev in out if (ev.get('slide') or {}).get('role') in ('start', 'middle')]
     holds = [ev for ev in out if ev['sustain'] >= RES // 2]
-    assert len(slides) == 10                      # 16 % of the notes
-    assert len(holds) == len(out) - len(slides)   # every other note rings into the next and is held
+    assert len(slides) == 6 and len(holds) == 7   # 10 % of the notes each, though every note rings into the next
     assert all(ev['sustain'] == RES - RES // 4 for ev in holds if ev is not out[-1])
     assert not any(ev['sustain'] for ev in slides)
     assert all(ev['ring'] == RES for ev in out)
@@ -548,7 +558,7 @@ def test_guitar_reduction_caps_density_and_reholds_the_notes_it_keeps():
         times = [e['tick'] / RES * BEAT_S for e in evs]
         assert _max_in_span(times, 10.0) <= burst and _max_in_span(times, 30.0) <= sustained
         held = [e for e in evs if e['sustain'] >= RES // 2]
-        assert len(held) >= 0.2 * len(evs)
+        assert 0 < len(held) <= -(-len(evs) // 10)
         for a, b in zip(evs, evs[1:]):
             assert a['tick'] + a['sustain'] < b['tick']
             if (a.get('slide') or {}).get('role') in ('start', 'middle'):
