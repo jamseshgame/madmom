@@ -19,6 +19,10 @@ folded onto the level's range by the monotone fold that collapses the
 fewest lane changes (up still means up; the same note is still the same
 lane), and accent chords are re-laid over the notes that are left so every
 level has the same "chord every Nth note" feel as Expert.
+
+A riff that `guitar-lanes` charted once (events tagged `riff`) is reduced
+once: every repeat keeps the same notes, frets, holds and slides. A hold ends
+where the next Expert note was, also when this level dropped that note.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ from ..tempo_math import build_tempo_segments, tick_to_seconds
 from .guitar_phrasing import (
     DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, mark_slides, note_importance, select_notes,
 )
+from .guitar_riffs import twin_groups, unify_frets
 from .lanes_guitar import accent_chords
 
 
@@ -138,7 +143,7 @@ def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, res
     gap_ticks = int(round(float(level.get('min_gap_beats', 0)) * resolution))
     kept = select_notes(ticks, times, scores, gap_ticks, float(level.get('min_gap_ms', 0)) / 1000.0,
                         max_nps=float(level.get('max_nps') or 0), max_peak_nps=float(level.get('max_peak_nps') or 0),
-                        max_notes=int(level.get('max_notes') or 0))
+                        max_notes=int(level.get('max_notes') or 0), twins=twin_groups(events))
 
     max_lane = int(level.get('max_lane', 4))
     anchors = fold_lanes([min(7 if f == 7 else int(f) for f in events[i]['frets']) % 7 for i in kept], max_lane)
@@ -160,13 +165,16 @@ def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, res
             ev['frets'] = [lane]
         ev.pop('slide', None)
         out.append(ev)
+    unify_frets(out)
     if any(ev.get('ring') is not None for ev in out):
         # Dropping notes opens room, so slides and holds are worked out again for this level. They
         # need to know how the notes ring; charts from other lane engines carry none and keep theirs.
         rules = dict(phrasing or {})
         rules.setdefault('slide_max_gap_beats', max(2.0, 2.0 * float(level.get('min_gap_beats', 0))))
-        mark_slides(out, resolution, rules)
-        apply_holds(out, resolution, rules)
+        twins = twin_groups(out)
+        mark_slides(out, resolution, rules, twins)
+        apply_holds(out, resolution, rules, twins,
+                    rooms=[ticks[i + 1] - ticks[i] if i + 1 < len(ticks) else None for i in kept])
     return out
 
 

@@ -348,7 +348,8 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
         # engines chart a bass, keys or "other" stem as a five-lane part.
         'name': GUITAR_PRESET,
         'description': 'One-shot guitar (also bass / keys): beat-anchored grid, madmom CNN onsets gated on the '
-                       'grid, one pitch per kind of note (harmonic clustering), pitch-rank lanes with accent '
+                       'grid, one pitch per kind of note (harmonic clustering), repeated riffs charted the same every '
+                       'time, pitch-rank lanes with accent '
                        'chords, holds and slides, note density capped per difficulty (900 notes at most), '
                        'Hard/Medium/Easy as 8ths / beats / half notes',
         'builtin': True,
@@ -376,7 +377,9 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
             'onsets': {'engine': 'onset-cnn', 'params': {}},
             'pitches': {'engine': 'harmonic-cluster', 'params': {'voice': 'top'}},
             'quantized': {'engine': 'nearest-grid', 'params': {'max_division': 16}},
-            'lanes_expert': {'engine': 'guitar-lanes', 'params': {}},
+            # The higher line is heard less surely than a single guitar, so
+            # its repeats need a little more help to be recognised.
+            'lanes_expert': {'engine': 'guitar-lanes', 'params': {'riff_strength': 0.4}},
             'lanes_filtered': {'engine': 'identity', 'params': {}},
             'difficulty': {'engine': 'guitar-reduction', 'params': {}},
         },
