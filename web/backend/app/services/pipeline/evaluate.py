@@ -61,6 +61,7 @@ class Chart:
 def parse_chart(text: str) -> Chart:
     chart = Chart()
     current: str | None = None
+    slides: list[tuple[str, int, int]] = []
     for raw in text.splitlines():
         line = raw.strip()
         m = _SECTION_RE.match(line)
@@ -84,6 +85,14 @@ def parse_chart(text: str) -> Chart:
                 chart.time_sigs.append((tick, int(parts[1])))
         elif _is_note_section(current) and parts[0] == 'N':
             chart.sections[current].append((tick, int(parts[1]), int(parts[2]) if len(parts) > 2 else 0))
+        elif _is_note_section(current) and parts[:2] == ['E', 'slide'] and len(parts) > 2 and parts[2].isdigit():
+            slides.append((current, tick, int(parts[2])))
+    # A slide start is written as `E slide <fret>` with no N row (chartio.ts); it is still a note.
+    for name, tick, fret in slides:
+        rows = chart.sections[name]
+        if not any(t == tick and f == fret for t, f, _s in rows):
+            rows.append((tick, fret, 0))
+            rows.sort()
     chart.tempo.sort(key=lambda t: t['tick'])
     chart.time_sigs.sort()
     return chart

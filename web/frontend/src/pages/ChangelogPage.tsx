@@ -10,6 +10,20 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.20.0',
+    date: '2026-12-19',
+    summary:
+      'Guitar charts from Generate are capped at what a hand can play and are phrased like the charts made in the Studio: fewer notes, more holds, and slides. A second guitar preset follows the riff when the stem also holds a rhythm guitar.',
+    entries: [
+      { kind: 'changed', text: 'guitar-v1 note density: every difficulty has a sustained cap, a burst cap and a 900-note ceiling (Expert 4.0 notes/s over any 30 s and 5.5 over any 10 s, Hard 2.8 / 3.8, Medium 1.8 / 2.4, Easy 1.0 / 1.3), set at the medians of the charts in the game. Notes are kept best first: the beat, loud notes and notes that change pitch stay, repeated strums go. Example: a 3:20 strummed song went from 1281 / 946 / 468 / 235 notes to 775 / 545 / 343 / 190.' },
+      { kind: 'added', text: 'guitar-v1 holds: a note with room after it is held until just before the next note when it rings through that room, and where the playing carries on, until about 30 % of the notes of a level are held (was 0–3 %). Holds are worked out again for each difficulty.' },
+      { kind: 'added', text: 'guitar-v1 slides: about one note in six slides into the next (single notes one or two lanes apart, half a beat to two beats apart, the most legato pairs first, chains of up to three). They are written in the editor\'s own format, so they open as slide runs in the beatmap editor and play as slides in the game.' },
+      { kind: 'changed', text: 'All caps and shares are parameters of the guitar-lanes and guitar-reduction engines in the Chart Pipeline (max_nps, max_peak_nps, max_notes, hold_share, slide_share); 0 switches a cap off.' },
+      { kind: 'added', text: 'guitar-lead-v1 preset, for a guitar stem that holds a rhythm guitar and a riff or lead over it. guitar-v1 charts the chord roots of such a stem, so the notes sit on one lane for bars at a time; guitar-lead-v1 follows the newly struck higher note instead, and thins the plain strums first. Pick it in the Generate modal when guitar-v1 gives you the strumming and not the riff. It is not what "auto" picks: on a stem with a single low guitar it follows overtones and is worse than guitar-v1.' },
+      { kind: 'added', text: 'harmonic-cluster pitch engine: "voice" parameter (root / top) with top_min_midi, top_share and rhythm_duck, editable in the Chart Pipeline.' },
+    ],
+  },
+  {
     version: '1.19.0',
     date: '2026-12-18',
     summary:

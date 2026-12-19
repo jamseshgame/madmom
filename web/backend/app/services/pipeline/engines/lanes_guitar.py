@@ -16,9 +16,17 @@ chords   In hand-made charts for this game a chord is an *accent*, not a
          quarter of the notes, always an adjacent pair, never two in a row,
          and not in the middle of a run that is changing lane every note.
          That is exactly what this engine writes.
-sustains a note that rings for at least `min_sustain_beats` with nothing
-         played over it becomes a sustain, ending a little before the next
-         note.
+density  before any of that the notes are thinned to what a hand can play
+         (`max_nps`, `max_peak_nps`, `max_notes`), keeping the beat, the
+         accents and the notes that change pitch.
+holds    a note with room after it is held until just before the next note
+         when it rings through that room, and where the playing simply
+         carries on, until about three notes in ten are held.
+slides   single notes a lane or two apart, ringing into each other, are
+         joined by a slide (about one note in six).
+
+The density, hold and slide rules live in `guitar_phrasing.py`, shared with
+`guitar-reduction`.
 
 No open notes: the reference charts never use them and they read badly on
 five lanes.
@@ -32,8 +40,12 @@ from typing import Any
 import numpy as np
 
 from ..registry import EngineSpec, Stage, register_engine
-from ..tempo_math import build_tempo_segments
-from .lanes_contour import _group_by_tick, _sustain_ticks
+from ..tempo_math import build_tempo_segments, seconds_to_tick, tick_to_seconds
+from .guitar_phrasing import (
+    DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, mark_slides, note_importance, select_notes,
+    sounding_ticks,
+)
+from .lanes_contour import _group_by_tick
 
 
 _PARAMS = {
@@ -55,10 +67,34 @@ _PARAMS = {
                            'label': 'Accent chord on every Nth note of a phrase (0 = no chords)'},
     'phrase_gap_beats': {'type': 'number', 'min': 0.5, 'max': 8, 'step': 0.5, 'default': 2.0,
                          'label': 'A rest this long (beats) starts a new phrase'},
-    'min_sustain_beats': {'type': 'number', 'min': 0.5, 'max': 4, 'step': 0.25, 'default': 1.0,
-                          'label': 'Min note length for a sustain (beats)'},
-    'sustain_gap_beats': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.125, 'default': 0.25,
-                          'label': 'Gap kept before the next note (beats)'},
+    'max_nps': {'type': 'number', 'min': 0, 'max': 12, 'step': 0.1,
+                'default': DEFAULT_DENSITY['expert']['max_nps'],
+                'label': 'Most notes per second over any 30 s (0 = no cap)'},
+    'max_peak_nps': {'type': 'number', 'min': 0, 'max': 16, 'step': 0.1,
+                     'default': DEFAULT_DENSITY['expert']['max_peak_nps'],
+                     'label': 'Most notes per second over any 10 s (0 = no cap)'},
+    'max_notes': {'type': 'number', 'min': 0, 'max': 5000, 'step': 50,
+                  'default': DEFAULT_DENSITY['expert']['max_notes'],
+                  'label': 'Most notes in the chart (0 = no cap)'},
+    'hold_min_gap_beats': {'type': 'number', 'min': 0.5, 'max': 4, 'step': 0.25,
+                           'default': DEFAULT_HOLDS['hold_min_gap_beats'],
+                           'label': 'Room after a note before it can be held (beats)'},
+    'hold_ring_ratio': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05,
+                        'default': DEFAULT_HOLDS['hold_ring_ratio'],
+                        'label': 'Share of that room the note must ring through to be held'},
+    'hold_min_beats': {'type': 'number', 'min': 0.25, 'max': 4, 'step': 0.25,
+                       'default': DEFAULT_HOLDS['hold_min_beats'],
+                       'label': 'Shortest hold (beats)'},
+    'hold_share': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': DEFAULT_HOLDS['hold_share'],
+                   'label': 'Holds are added where the playing carries on until this share of the notes is held'},
+    'hold_keep_gap_beats': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.125,
+                            'default': DEFAULT_HOLDS['hold_keep_gap_beats'],
+                            'label': 'Gap kept between a hold and the next note (beats)'},
+    'slide_share': {'type': 'number', 'min': 0, 'max': 0.5, 'step': 0.01, 'default': DEFAULT_SLIDES['slide_share'],
+                    'label': 'Share of notes that slide into the next one (0 = no slides)'},
+    'slide_max_gap_beats': {'type': 'number', 'min': 0.5, 'max': 8, 'step': 0.5,
+                            'default': DEFAULT_SLIDES['slide_max_gap_beats'],
+                            'label': 'Longest gap a slide can span (beats)'},
 }
 
 _N_LANES = 5
@@ -170,6 +206,37 @@ def chord_frets(lane: int) -> list[int]:
     return [lane, lane + 1] if lane < 4 else [3, 4]
 
 
+def thin_notes(notes: list[dict], segs, resolution: int, params: dict[str, Any],
+               phrase_gap_beats: float) -> list[dict]:
+    """The notes a hand can play: `notes` thinned to the density caps."""
+    caps = {k: params.get(k, v) for k, v in DEFAULT_DENSITY['expert'].items()}
+    if not notes or not any(float(v or 0) > 0 for v in caps.values()):
+        return notes
+    ticks = [int(x['tick']) for x in notes]
+    times = [tick_to_seconds(t, segs, resolution) for t in ticks]
+    phrase_gap = int(phrase_gap_beats * resolution)
+    scores = []
+    for i, note in enumerate(notes):
+        prev = notes[i - 1] if i else None
+        moves = (prev is not None and note['midi'] is not None and prev['midi'] is not None
+                 and note['midi'] != prev['midi'])
+        room = ticks[i + 1] - ticks[i] if i + 1 < len(notes) else 4 * resolution
+        scores.append(note_importance(int(note.get('metric_weight') or 0), note.get('velocity'),
+                                      room >= resolution, i == 0 or ticks[i] - ticks[i - 1] >= phrase_gap, moves))
+    kept = select_notes(ticks, times, scores, max_nps=float(caps['max_nps'] or 0),
+                        max_peak_nps=float(caps['max_peak_nps'] or 0), max_notes=int(caps['max_notes'] or 0))
+    return [notes[i] for i in kept]
+
+
+def ring_ticks(note: dict, segs, resolution: int) -> int:
+    """How long the note rings, in ticks (0 when unknown)."""
+    dur = float(note.get('duration_s') or 0.0)
+    if dur <= 0:
+        return 0
+    start_s = tick_to_seconds(note['tick'], segs, resolution)
+    return max(0, int(seconds_to_tick(start_s + dur, segs, resolution)) - int(note['tick']))
+
+
 def run_guitar_lanes(audio_path, upstream, params, on_progress):
     grid = upstream['grid']
     quant = upstream['quantized']
@@ -179,33 +246,35 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
     )
     every = int(params.get('accent_chord_every', 4))
     phrase_gap = float(params.get('phrase_gap_beats', 2.0))
-    min_sus = float(params.get('min_sustain_beats', 1.0))
-    gap = int(round(float(params.get('sustain_gap_beats', 0.25)) * resolution))
-    step = max(1, resolution // 4)
 
-    notes = _group_by_tick(quant['events'])
-    on_progress('dp', 30, f'Assigning lanes to {len(notes)} notes…')
+    heard = _group_by_tick(quant['events'])
+    for note in heard:
+        note['ring'] = ring_ticks(note, segs, resolution)
+    for note, sound in zip(heard, sounding_ticks([x['tick'] for x in heard], [x['ring'] for x in heard], resolution)):
+        note['sound'] = sound
+    notes = thin_notes(heard, segs, resolution, params, phrase_gap)
+    on_progress('dp', 30, f'Assigning lanes to {len(notes)} of {len(heard)} notes…')
     lanes = assign_lanes(notes, params)
     chords = accent_chords(notes, lanes, every, resolution, phrase_gap)
 
     out = []
     for i, (note, lane) in enumerate(zip(notes, lanes)):
-        next_tick = notes[i + 1]['tick'] if i + 1 < len(notes) else None
-        sustain = _sustain_ticks(note, next_tick, segs, resolution, min_sus, gap)
-        ev = {'tick': note['tick'], 'frets': chord_frets(lane) if chords[i] else [lane],
-              'sustain': (sustain // step) * step, 'section': 'song',
-              'midi': note['midi'], 'pitches': note['pitches']}
+        ev = {'tick': note['tick'], 'frets': chord_frets(lane) if chords[i] else [lane], 'sustain': 0,
+              'section': 'song', 'midi': note['midi'], 'pitches': note['pitches'],
+              'ring': note['ring'], 'sound': note['sound']}
         if note.get('velocity') is not None:
             ev['velocity'] = note['velocity']
         out.append(ev)
+    slides = mark_slides(out, resolution, params)
+    holds = apply_holds(out, resolution, params)
     metric_weights = {str(e['tick']): int(e.get('metric_weight', 0)) for e in quant['events'] if not e.get('dropped')}
-    on_progress('done', 100, f'{len(out)} lane events, {sum(1 for e in out if e["sustain"])} sustains, '
-                             f'{sum(1 for e in out if len(e["frets"]) == 2)} chords')
+    on_progress('done', 100, f'{len(out)} lane events, {holds} holds, '
+                             f'{slides} slides, {sum(1 for e in out if len(e["frets"]) == 2)} chords')
     return {'engine': 'guitar-lanes', 'params': params, 'generated_at': _now(),
             'lanes': out, 'metric_weights': metric_weights}
 
 
 register_engine(Stage.LANES_EXPERT, EngineSpec(
-    id='guitar-lanes', display_name='Guitar lanes (pitch-rank Viterbi, accent chords, sustains)',
+    id='guitar-lanes', display_name='Guitar lanes (density cap, pitch-rank Viterbi, accent chords, holds, slides)',
     params_schema=_PARAMS, runner=run_guitar_lanes,
 ))

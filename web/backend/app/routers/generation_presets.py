@@ -31,6 +31,7 @@ _OPTIONAL_STAGE_KEYS = ('grid', 'difficulty')
 # Name of the built-in one-shot guitar preset (what `auto` resolves to for
 # every pitched stem).
 GUITAR_PRESET = 'guitar-v1'
+GUITAR_LEAD_PRESET = 'guitar-lead-v1'
 
 # `auto` is the picker's default entry. It is not stored anywhere: the list
 # endpoint synthesises it per stem as a copy of the preset that charts that
@@ -348,12 +349,32 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
         'name': GUITAR_PRESET,
         'description': 'One-shot guitar (also bass / keys): beat-anchored grid, madmom CNN onsets gated on the '
                        'grid, one pitch per kind of note (harmonic clustering), pitch-rank lanes with accent '
-                       'chords and sustains, Hard/Medium/Easy as 8ths / beats / half notes',
+                       'chords, holds and slides, note density capped per difficulty (900 notes at most), '
+                       'Hard/Medium/Easy as 8ths / beats / half notes',
         'builtin': True,
         'generation': {
             'grid': {'engine': 'madmom-downbeat', 'params': {}},
             'onsets': {'engine': 'onset-cnn', 'params': {}},
             'pitches': {'engine': 'harmonic-cluster', 'params': {}},
+            'quantized': {'engine': 'nearest-grid', 'params': {'max_division': 16}},
+            'lanes_expert': {'engine': 'guitar-lanes', 'params': {}},
+            'lanes_filtered': {'engine': 'identity', 'params': {}},
+            'difficulty': {'engine': 'guitar-reduction', 'params': {}},
+        },
+    },
+    {
+        # guitar-v1 for a stem that holds two guitars: a rhythm guitar and a
+        # higher riff or lead over it. Opt-in, never what `auto` resolves to:
+        # on a single guitar playing low it follows overtones.
+        'name': GUITAR_LEAD_PRESET,
+        'description': 'Guitar stem with a riff or lead over a rhythm guitar: as guitar-v1, but follows the higher '
+                       'guitar instead of the chord roots. Use it when guitar-v1 charts the strumming and not the '
+                       'riff; on a single low guitar it is worse than guitar-v1',
+        'builtin': True,
+        'generation': {
+            'grid': {'engine': 'madmom-downbeat', 'params': {}},
+            'onsets': {'engine': 'onset-cnn', 'params': {}},
+            'pitches': {'engine': 'harmonic-cluster', 'params': {'voice': 'top'}},
             'quantized': {'engine': 'nearest-grid', 'params': {'max_division': 16}},
             'lanes_expert': {'engine': 'guitar-lanes', 'params': {}},
             'lanes_filtered': {'engine': 'identity', 'params': {}},
