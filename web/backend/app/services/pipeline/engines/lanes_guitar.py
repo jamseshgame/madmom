@@ -86,7 +86,7 @@ _PARAMS = {
                        'default': DEFAULT_HOLDS['hold_min_beats'],
                        'label': 'Shortest hold (beats)'},
     'hold_share': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': DEFAULT_HOLDS['hold_share'],
-                   'label': 'Holds are added where the playing carries on until this share of the notes is held'},
+                   'label': 'Most notes that may be held, as a share of the chart (0 = no holds)'},
     'hold_keep_gap_beats': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.125,
                             'default': DEFAULT_HOLDS['hold_keep_gap_beats'],
                             'label': 'Gap kept between a hold and the next note (beats)'},

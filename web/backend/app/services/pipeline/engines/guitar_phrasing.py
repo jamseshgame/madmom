@@ -9,15 +9,17 @@ density  A plastic-guitar chart is capped by the hand, not by the recording.
          (Expert 3.8 notes/s, Hard 2.9, Medium 1.7, Easy 1.0), and no level
          goes over 900 notes. Notes are admitted best first, so what is left
          of a wall of strumming is its accents and its changes of pitch.
-holds    The game's own charts hold far more notes than the imported ones
-         (a quarter to a third of the notes, against 3–8 %). A note with
-         room after it is held until just before the next note when the
-         guitar keeps sounding through that room: either the note itself
-         rings (`ring`), or the playing carries on in notes this level has
-         dropped (`sound`). A note that rings on its own is always held;
-         the others fill the chart up to `hold_share`.
-slides   `E slide <fret>` joins a note to the next one. The game's own
-         charts put one on about 15 % of the notes: single notes a lane or
+holds    The charts in the game hold few notes: 3 % of a Hard chart at the
+         median, 7 % at the upper quartile, 1.5 beats long. A note with a
+         beat of room after it can be held until just before the next note
+         when the guitar keeps sounding through that room: either the note
+         itself rings (`ring`), or the playing carries on in notes this
+         level has dropped (`sound`). Nearly every stem offers far more
+         such notes than a chart should hold, so `hold_share` caps them
+         (10 %) and the longest, most ringing ones are held first.
+slides   `E slide <fret>` joins a note to the next one. The charts in the
+         game put one on 11 % of the notes at the median; `slide_share`
+         allows 10 %: single notes a lane or
          two apart, half a beat to two beats apart, ideally ringing into
          each other. Runs of slides form one chain; the chain is written
          the way the Studio editor writes it (see `serialize.py`).
@@ -25,6 +27,7 @@ slides   `E slide <fret>` joins a note to the next one. The game's own
 from __future__ import annotations
 
 import bisect
+import math
 from typing import Any
 
 
@@ -38,14 +41,14 @@ DEFAULT_DENSITY: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_HOLDS: dict[str, float] = {
-    'hold_min_gap_beats': 0.75, 'hold_keep_gap_beats': 0.25, 'hold_ring_ratio': 0.5, 'hold_min_beats': 0.5,
-    'hold_share': 0.3,
+    'hold_min_gap_beats': 1.0, 'hold_keep_gap_beats': 0.25, 'hold_ring_ratio': 0.5, 'hold_min_beats': 0.75,
+    'hold_share': 0.10,
 }
 
 SOUND_CAP_BEATS = 8
 
 DEFAULT_SLIDES: dict[str, float] = {
-    'slide_share': 0.16, 'slide_min_gap_beats': 0.5, 'slide_max_gap_beats': 2.0,
+    'slide_share': 0.10, 'slide_min_gap_beats': 0.5, 'slide_max_gap_beats': 2.0,
     'slide_max_lane_step': 2, 'slide_max_chain': 3,
 }
 
@@ -145,12 +148,13 @@ def sounding_ticks(ticks: list[int], rings: list[int], resolution: int) -> list[
 
 def apply_holds(events: list[dict], resolution: int, params: dict[str, Any] | None = None) -> int:
     """Set `sustain` on `events` (one per tick, ascending, each with `ring`
-    and optionally `sound`) and return how many are held. A note that rings
-    through its room on its own is always held; notes whose room is only
-    filled by playing this level dropped are added, longest first, until
-    `hold_share` of the notes are held. Notes that carry a slide are left
-    alone: the chart format has no sustain for them."""
-    share = float((params or {}).get('hold_share', DEFAULT_HOLDS['hold_share']) or 0.0)
+    and optionally `sound`) and return how many are held. At most
+    `hold_share` of the notes are held, best first: the longer the hold and
+    the more of its room the note rings through on its own (and not only
+    because playing this level dropped carries on), the better. Notes that
+    carry a slide are left alone: the chart format has no sustain for them."""
+    share = (params or {}).get('hold_share')
+    share = float(DEFAULT_HOLDS['hold_share'] if share is None else share)
     n = len(events)
     candidates = []
     for i, ev in enumerate(events):
@@ -164,12 +168,13 @@ def apply_holds(events: list[dict], resolution: int, params: dict[str, Any] | No
         if length <= 0:
             continue
         rings = min(1.0, own / (room if room is not None else length))
-        score = 2.0 * rings + 0.25 * min(4.0, length / resolution)
-        candidates.append((0 if own_length else 1, -score, i, length))
-    budget = n if share >= 1.0 else int(round(share * n))
-    sure = [c for c in candidates if c[0] == 0]
-    held = sure + sorted(c for c in candidates if c[0] == 1)[:max(0, budget - len(sure))]
-    for _tier, _neg, i, length in held:
+        # Long notes first: with few holds to give out, they go to the notes a player would expect to hold.
+        score = rings + 0.5 * min(4.0, length / resolution)
+        candidates.append((-score, i, length))
+    # Rounded up, so a short level (a handful of long notes) is not left with no hold at all.
+    budget = n if share >= 1.0 else (math.ceil(share * n - 1e-9) if share > 0 else 0)
+    held = sorted(candidates)[:max(0, budget)]
+    for _neg, i, length in held:
         events[i]['sustain'] = length
     return len(held)
 
