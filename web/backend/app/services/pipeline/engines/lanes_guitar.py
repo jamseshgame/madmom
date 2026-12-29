@@ -16,14 +16,18 @@ chords   In hand-made charts for this game a chord is an *accent*, not a
          quarter of the notes, always an adjacent pair, never two in a row,
          and not in the middle of a run that is changing lane every note.
          That is exactly what this engine writes.
-density  before any of that the notes are thinned to what a hand can play
+riffs    first of all, bars that sound alike are found and charted as one
+         riff, the same every time it comes round (`guitar_riffs.py`,
+         `riff_strength`). Everything below then decides on "this note of
+         the riff", not on each repeat.
+density  before lanes are laid the notes are thinned to what a hand can play
          (`max_nps`, `max_peak_nps`, `max_notes`), keeping the beat, the
          accents and the notes that change pitch.
 holds    a note with room after it is held until just before the next note
-         when it rings through that room, and where the playing simply
-         carries on, until about three notes in ten are held.
+         when it rings through that room, the longest first, up to one
+         note in ten.
 slides   single notes a lane or two apart, ringing into each other, are
-         joined by a slide (about one note in six).
+         joined by a slide (about one note in ten).
 
 The density, hold and slide rules live in `guitar_phrasing.py`, shared with
 `guitar-reduction`.
@@ -45,10 +49,17 @@ from .guitar_phrasing import (
     DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, mark_slides, note_importance, select_notes,
     sounding_ticks,
 )
+from .guitar_riffs import (
+    bar_spectra, bar_ticks, find_riffs, group_bars, twin_groups, unify_frets, vote_notes,
+)
 from .lanes_contour import _group_by_tick
 
 
+DEFAULT_RIFF_STRENGTH = 0.25
+
 _PARAMS = {
+    'riff_strength': {'type': 'number', 'min': 0, 'max': 0.6, 'step': 0.05, 'default': DEFAULT_RIFF_STRENGTH,
+                      'label': 'Chart repeated bars the same: higher = bars may sound less alike (0 = off)'},
     'register_window_notes': {'type': 'number', 'min': 8, 'max': 512, 'step': 8, 'default': 96,
                               'label': 'Notes around each note that define the pitches in use'},
     'main_pitch_share': {'type': 'number', 'min': 0, 'max': 0.2, 'step': 0.01, 'default': 0.04,
@@ -224,7 +235,8 @@ def thin_notes(notes: list[dict], segs, resolution: int, params: dict[str, Any],
         scores.append(note_importance(int(note.get('metric_weight') or 0), note.get('velocity'),
                                       room >= resolution, i == 0 or ticks[i] - ticks[i - 1] >= phrase_gap, moves))
     kept = select_notes(ticks, times, scores, max_nps=float(caps['max_nps'] or 0),
-                        max_peak_nps=float(caps['max_peak_nps'] or 0), max_notes=int(caps['max_notes'] or 0))
+                        max_peak_nps=float(caps['max_peak_nps'] or 0), max_notes=int(caps['max_notes'] or 0),
+                        twins=twin_groups(notes))
     return [notes[i] for i in kept]
 
 
@@ -235,6 +247,19 @@ def ring_ticks(note: dict, segs, resolution: int) -> int:
         return 0
     start_s = tick_to_seconds(note['tick'], segs, resolution)
     return max(0, int(seconds_to_tick(start_s + dur, segs, resolution)) - int(note['tick']))
+
+
+def repeat_riffs(notes: list[dict], audio_path, grid: dict, segs, resolution: int,
+                 strength: float) -> tuple[list[dict], int, int]:
+    """`notes` with every repeated bar charted from its riff's agreed
+    version, and (number of riffs, bars they cover). Without audio, or with
+    `strength` 0, the notes come back as they are."""
+    if strength <= 0 or audio_path is None or not notes:
+        return notes, 0, 0
+    bars = bar_ticks(grid, max(int(x['tick']) for x in notes), resolution)
+    spectra, levels = bar_spectra(audio_path, bars, segs, resolution)
+    riffs = find_riffs(group_bars(spectra, strength, levels), bars, notes)
+    return vote_notes(notes, bars, riffs, levels), len(riffs), sum(len(r) for r in riffs)
 
 
 def run_guitar_lanes(audio_path, upstream, params, on_progress):
@@ -248,6 +273,11 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
     phrase_gap = float(params.get('phrase_gap_beats', 2.0))
 
     heard = _group_by_tick(quant['events'])
+    strength = params.get('riff_strength')
+    strength = DEFAULT_RIFF_STRENGTH if strength is None else float(strength)
+    if strength > 0:
+        on_progress('riffs', 5, 'Looking for repeated riffs…')
+    heard, riffs, riff_bars = repeat_riffs(heard, audio_path, grid, segs, resolution, strength)
     for note in heard:
         note['ring'] = ring_ticks(note, segs, resolution)
     for note, sound in zip(heard, sounding_ticks([x['tick'] for x in heard], [x['ring'] for x in heard], resolution)):
@@ -264,17 +294,22 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
               'ring': note['ring'], 'sound': note['sound']}
         if note.get('velocity') is not None:
             ev['velocity'] = note['velocity']
+        if note.get('riff') is not None:
+            ev.update(riff=note['riff'], bar=note['bar'], slot=note['slot'])
         out.append(ev)
-    slides = mark_slides(out, resolution, params)
-    holds = apply_holds(out, resolution, params)
+    unify_frets(out)
+    twins = twin_groups(out)
+    slides = mark_slides(out, resolution, params, twins)
+    holds = apply_holds(out, resolution, params, twins)
     metric_weights = {str(e['tick']): int(e.get('metric_weight', 0)) for e in quant['events'] if not e.get('dropped')}
-    on_progress('done', 100, f'{len(out)} lane events, {holds} holds, '
+    metric_weights.update({str(x['tick']): int(x['metric_weight']) for x in heard if x.get('riff') is not None})
+    on_progress('done', 100, f'{len(out)} lane events, {riffs} riffs over {riff_bars} bars, {holds} holds, '
                              f'{slides} slides, {sum(1 for e in out if len(e["frets"]) == 2)} chords')
     return {'engine': 'guitar-lanes', 'params': params, 'generated_at': _now(),
             'lanes': out, 'metric_weights': metric_weights}
 
 
 register_engine(Stage.LANES_EXPERT, EngineSpec(
-    id='guitar-lanes', display_name='Guitar lanes (density cap, pitch-rank Viterbi, accent chords, holds, slides)',
+    id='guitar-lanes', display_name='Guitar lanes (repeated riffs, density cap, pitch-rank Viterbi, accent chords, holds, slides)',
     params_schema=_PARAMS, runner=run_guitar_lanes,
 ))

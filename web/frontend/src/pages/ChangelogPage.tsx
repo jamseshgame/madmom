@@ -10,6 +10,18 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.21.0',
+    date: '2026-12-20',
+    summary:
+      'Generated guitar charts now play a riff the same way every time it comes round. Before, every note was decided on its own, so the same bar came out differently at each repeat. On eight songs that also have a hand-made chart, 42 % of the Expert bars now repeat an earlier bar exactly (was 7 %, hand-made 37 %), and the notes match the hand-made timing as well as before.',
+    entries: [
+      { kind: 'added', text: 'Riff-first charting in guitar-v1 and guitar-lead-v1: bars that sound alike are found in the stem, one version is agreed from all of their repeats (a note more than half of them have is in, any other is out), and that version is charted once and used every time, with the same frets, chords, holds and slides on all four difficulties. Where a density cap binds, a repeat can still lose a note the others keep.' },
+      { kind: 'added', text: 'riff_strength parameter of guitar-lanes in the Chart Pipeline: how unlike two bars may sound and still count as the same riff. 0.25 in guitar-v1, 0.4 in guitar-lead-v1, 0 switches it off.' },
+      { kind: 'fixed', text: 'Hard, Medium and Easy no longer hold a note across notes that were taken out for that difficulty. About half the holds on Medium and nearly all on Easy did; a hold now ends where the next Expert note was. Up to 10 % of the notes of a level are still held.' },
+      { kind: 'changed', text: 'Known limits: a wrong note that most repeats agree on is now wrong in all of them, and the Studio cannot hear a deliberate small variation from a mistake, so it is usually smoothed away. Fix such a bar in the editor, or lower riff_strength.' },
+    ],
+  },
+  {
     version: '1.20.1',
     date: '2026-12-19',
     summary:
