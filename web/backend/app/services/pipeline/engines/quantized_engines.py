@@ -21,7 +21,7 @@ _NEAREST_PARAMS = {
 
 
 # S3 per-onset fields forwarded onto each quantized event when present.
-_PASSTHROUGH_KEYS = ('all_pitches_midi', 'duration_s', 'dominant_confidence', 'velocity')
+_PASSTHROUGH_KEYS = ('all_pitches_midi', 'duration_s', 'dominant_confidence', 'velocity', 'strike', 'chordness')
 
 
 def _grid_to_segments(grid_payload: dict) -> tuple[list[dict], int]:

@@ -151,6 +151,12 @@ def vote_notes(notes: list[dict], bars: list[int], riffs: list[list[int]],
             agreed = {**model, 'velocity': _loudness(heard),
                       'duration_s': float(np.median([float(x.get('duration_s') or 0.0) for x in heard])),
                       'metric_weight': max(int(x.get('metric_weight') or 0) for x in heard)}
+            strikes = [float(x['strike']) for x in heard if x.get('strike') is not None]
+            if strikes:
+                agreed['strike'] = float(np.mean(strikes))
+            fullness = [float(x['chordness']) for x in heard if x.get('chordness') is not None]
+            if fullness:
+                agreed['chordness'] = float(np.mean(fullness))
             for b in members:
                 if slot not in by_bar[b] and levels is not None:
                     k = min(SLICES - 1, slot * SLICES // (bars[b + 1] - bars[b]))
