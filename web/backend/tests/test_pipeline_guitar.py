@@ -440,11 +440,71 @@ def test_guitar_lanes_thins_a_wall_of_sixteenths_to_a_playable_density():
     up = {'grid': _grid(120), 'quantized': quant}
     out = lanes_guitar.run_guitar_lanes(None, up, {}, _noop)['lanes']
     times = [ev['tick'] / RES * BEAT_S for ev in out]
-    assert _max_in_span(times, 10.0) <= 55 and _max_in_span(times, 30.0) <= 120
-    assert 200 <= len(out) <= 245
+    assert _max_in_span(times, 10.0) <= 60 and _max_in_span(times, 30.0) <= 150
+    assert 250 <= len(out) <= 300
     assert len(lanes_guitar.run_guitar_lanes(None, up, {'max_notes': 100}, _noop)['lanes']) <= 100
     uncapped = lanes_guitar.run_guitar_lanes(None, up, {'max_nps': 0, 'max_peak_nps': 0, 'max_notes': 0}, _noop)
     assert len(uncapped['lanes']) == 480
+
+
+def test_a_clearly_struck_note_outranks_a_loud_one():
+    faint = guitar_phrasing.note_importance(2, 0.9, False, False, False, strike=0.2)
+    clear = guitar_phrasing.note_importance(2, 0.1, False, False, False, strike=0.9)
+    assert clear > faint
+    # Charts without `strike` (other pitch engines, older runs) still rank by loudness.
+    assert guitar_phrasing.note_importance(2, 0.9, False, False, False) > guitar_phrasing.note_importance(
+        2, 0.1, False, False, False)
+    assert guitar_phrasing.note_importance(3, 0.1, False, False, False, strike=0.0) > clear  # the beat still wins
+
+
+def test_guitar_lanes_thinning_keeps_the_clearly_struck_sixteenths():
+    quant = _quantized([45] * 480, step=RES // 4)  # 8 notes/s for 60 s
+    for k, ev in enumerate(quant['events']):
+        # The 16ths before each 8th are faint but loud; the ones after it clear but quiet.
+        ev['strike'], ev['velocity'] = {1: (0.9, 0.1), 3: (0.1, 0.9)}.get(k % 4, (0.8, 0.5))
+    out = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(120), 'quantized': quant}, {}, _noop)['lanes']
+    kept = {ev['tick'] // (RES // 4) % 4 for ev in out}
+    assert 1 in kept and 3 not in kept
+    assert all(ev['strike'] in (0.8, 0.9) for ev in out)
+    # A dropped event's strike is not taken over by the note on its tick.
+    quant['events'].append({**quant['events'][0], 'dropped': True, 'strike': 1.0})
+    quant['events'][0]['strike'] = 0.3
+    again = lanes_guitar.run_guitar_lanes(None, {'grid': _grid(120), 'quantized': quant},
+                                          {'max_nps': 0, 'max_peak_nps': 0, 'max_notes': 0}, _noop)['lanes']
+    assert again[0]['tick'] == 0 and again[0]['strike'] == 0.3
+
+
+def test_harmonic_cluster_reports_strike_and_the_quantizer_passes_it_on(tmp_path):
+    import soundfile as sf
+    from app.services.pipeline.engines import quantized_engines
+
+    sr = 22050
+    seq = [52, 57, 52, 57]
+    sf.write(str(tmp_path / 'guitar.wav'), np.concatenate([_pluck(m, 0.5, sr) for m in seq]), sr)
+    onsets = [{'time_s': 1.0, 'confidence': 0.25}, {'time_s': 0.0, 'confidence': 0.9},  # not in time order
+              {'time_s': 1.5, 'confidence': 1.7}, {'time_s': 0.5}]
+    up = {'onsets': {'engine': 'onset-cnn', 'onsets': onsets + [{'time_s': 1.75, 'confidence': float('nan')}]}}
+    pitches = pitches_harmonic.run_harmonic_cluster(tmp_path / 'guitar.wav', up, {}, _noop)
+    pitches['per_onset'].pop()  # the NaN onset: no strike
+    assert [n['time_s'] for n in pitches['per_onset']] == [0.0, 0.5, 1.0, 1.5]
+    assert [n.get('strike') for n in pitches['per_onset']] == [0.9, None, 0.25, 1.0]
+    quant = quantized_engines.run_nearest_grid(None, {'grid': _grid(), 'pitches': pitches}, {}, _noop)
+    assert [e.get('strike') for e in quant['events']] == [0.9, None, 0.25, 1.0]
+    # Another detector's confidence is on another scale: no strike, thinning goes by loudness.
+    other = pitches_harmonic.run_harmonic_cluster(tmp_path / 'guitar.wav',
+                                                  {'onsets': {'engine': 'aubio', 'onsets': onsets}}, {}, _noop)
+    assert all('strike' not in n for n in other['per_onset'])
+
+
+def test_reduction_ranks_by_strike_and_a_riff_note_takes_the_mean_strike():
+    clear = difficulty_guitar.importance({'velocity': 0.1, 'strike': 0.9}, 2, False)
+    assert clear > difficulty_guitar.importance({'velocity': 0.9, 'strike': 0.2}, 2, False)
+    bars = [0, 4 * RES, 8 * RES, 12 * RES]
+    notes = [{'tick': b + k * RES, 'midi': 45, 'pitches': [45], 'velocity': 0.5, 'duration_s': 0.1,
+              'metric_weight': 1, 'strike': s}
+             for b, s in zip(bars[:3], (0.2, 0.6, 1.0)) for k in range(4)]
+    voted = guitar_riffs.vote_notes(notes, bars, [[0, 1, 2]], None)
+    assert len(voted) == 12 and all(abs(n['strike'] - 0.6) < 1e-9 for n in voted)
 
 
 def test_guitar_lanes_holds_and_slides_a_ringing_line():
@@ -480,6 +540,101 @@ def test_fold_lanes_is_monotone_and_keeps_the_most_changes():
     assert folded[0] != folded[1] and folded[4] != folded[5]
     assert difficulty_guitar.fold_lanes(lanes, 4) == lanes
     assert difficulty_guitar.fold_lanes([0, 5, 6], 4) == [0, 4, 4]  # out-of-range lanes are clamped
+
+
+# ── chords where the guitar plays them ────────────────────────────────────
+
+def test_heard_chords_takes_the_fullest_share_and_defers_without_scores():
+    scores = [0.1, 2.0, None, -1.0, 1.5, 0.0, 0.4, -0.3, 0.9, 0.2]
+    assert [i for i, c in enumerate(guitar_phrasing.heard_chords(scores, 0.3)) if c] == [1, 4, 8]
+    assert guitar_phrasing.heard_chords(scores, 0.0) == [False] * 10
+    # Under half the notes scored (another pitch engine): the caller keeps its own rule.
+    assert guitar_phrasing.heard_chords([None] * 6 + [1.0] * 4, 0.3) is None
+    assert guitar_phrasing.heard_chords([], 0.3) is None
+    # A handful of fully scored notes is still scored; a reduced level is told what the whole chart was.
+    assert guitar_phrasing.heard_chords([0.1, 0.9, 0.2], 0.0) == [False, False, False]
+    assert guitar_phrasing.heard_chords([None, None, 0.9], 0.34, scored=True) == [False, False, True]
+    assert guitar_phrasing.heard_chords([0.1, 0.9, 0.2], 0.34, scored=False) is None
+
+
+def test_chord_scores_rank_full_spectra_above_single_strings():
+    frame_s = pitches_harmonic._HOP / pitches_harmonic._SR
+    times = np.arange(16) * 0.5 + 0.1
+    cqt = np.full((pitches_harmonic._BPO * pitches_harmonic._OCTAVES, int(9.0 / frame_s)), 1e-4, dtype=np.float32)
+    for i, t in enumerate(times):
+        for root in ([12, 33, 45, 60] if i % 2 else [12]):  # every other note: four strings, not one
+            for h in range(1, 13):  # each string with its overtones
+                k = root + int(round(pitches_harmonic._BPO * np.log2(h)))
+                cqt[k, int(t / frame_s):int((t + 0.3) / frame_s)] += 1.0 / h
+    same = np.ones(16)
+    scores = pitches_harmonic.chord_scores(cqt, times, same, same, [45] * 16)
+    assert min(scores[1::2]) > max(scores[0::2])
+    # A note that moves to a new pitch is less chord-like than one that repeats it, all else equal.
+    flat = np.full_like(cqt, 1.0)
+    moving = pitches_harmonic.chord_scores(flat, times, same, same, [45] * 8 + [47] + [47] * 7)
+    assert moving[8] < moving[9] and moving[9] == pytest.approx(moving[7])
+    # Ringing longer and sounding louder both count towards a chord.
+    more = np.where(np.arange(16) == 5, 3.0, 1.0)
+    for ring, level in ((more, same), (same, more)):
+        other = pitches_harmonic.chord_scores(flat, times, level, ring, [45] * 16)
+        assert other[5] > other[4] and other[4] == pytest.approx(other[6])
+    assert pitches_harmonic.chord_scores(cqt, times[:5], same[:5], same[:5], [45] * 5) == [None] * 5
+    silent = pitches_harmonic.chord_scores(np.zeros_like(cqt), times, same, same, [45] * 16)
+    assert silent == [None] * 16
+
+
+def test_harmonic_cluster_scores_strummed_chords_above_single_notes(tmp_path):
+    import soundfile as sf
+    from app.services.pipeline.engines import quantized_engines
+
+    sr = 22050
+    single = _pluck(52, 0.5, sr)
+    chord = (_pluck(52, 0.5, sr) + _pluck(56, 0.5, sr) + _pluck(59, 0.5, sr) + _pluck(64, 0.5, sr)) / 2.0
+    sf.write(str(tmp_path / 'guitar.wav'), np.concatenate([chord if i % 2 else single for i in range(16)]), sr)
+    up = {'onsets': {'engine': 'onset-cnn', 'onsets': [{'time_s': 0.5 * i, 'confidence': 0.8} for i in range(16)]}}
+    notes = pitches_harmonic.run_harmonic_cluster(tmp_path / 'guitar.wav', up, {}, _noop)
+    scores = [n['chordness'] for n in notes['per_onset']]
+    assert min(scores[1::2]) > max(scores[0::2])
+    quant = quantized_engines.run_nearest_grid(None, {'grid': _grid(), 'pitches': notes}, {}, _noop)
+    assert [e['chordness'] for e in quant['events']] == scores
+
+
+def test_guitar_lanes_puts_chords_where_the_notes_sound_full():
+    quant = _quantized([45] * 64)
+    for k, ev in enumerate(quant['events']):
+        ev['chordness'] = 2.0 if 16 <= k < 32 else -0.5
+    up = {'grid': _grid(), 'quantized': quant}
+    out = lanes_guitar.run_guitar_lanes(None, up, {'chord_share': 0.25, 'riff_strength': 0}, _noop)['lanes']
+    assert [len(ev['frets']) == 2 for ev in out] == [16 <= k < 32 for k in range(64)]
+    assert all(ev['chordness'] in (2.0, -0.5) for ev in out)
+    none = lanes_guitar.run_guitar_lanes(None, up, {'chord_share': 0, 'riff_strength': 0}, _noop)['lanes']
+    assert all(len(ev['frets']) == 1 for ev in none)
+
+
+def test_reduction_keeps_chords_on_the_full_notes_and_none_on_easy():
+    lanes = [{'tick': i * RES, 'frets': [1, 2] if i % 4 == 1 else [1], 'sustain': 0, 'velocity': 0.7,
+              'chordness': 2.0 if i % 4 == 1 else -0.5} for i in range(64)]
+    up = {'grid': _grid(16), 'lanes_filtered': {'lanes': lanes}}
+    out = difficulty_guitar.run_guitar_reduction(None, up, {'hard': {'chord_share': 0.25}}, _noop)['by_difficulty']
+    hard = out['hard']['lanes']
+    assert len(hard) == 64 and [len(ev['frets']) == 2 for ev in hard] == [i % 4 == 1 for i in range(64)]
+    assert out['easy']['lanes'] and all(len(ev['frets']) == 1 for ev in out['easy']['lanes'])
+    # Three notes are enough to go by, a missing share means the default, and Medium keeps to its lane range.
+    few = {'grid': _grid(16), 'lanes_filtered': {'lanes': [dict(ev, frets=[3, 4]) for ev in lanes[:3]]}}
+    small = difficulty_guitar.run_guitar_reduction(None, few, {'hard': {'chord_share': None}}, _noop)['by_difficulty']
+    assert [len(ev['frets']) for ev in small['hard']['lanes']] == [1, 2, 1]
+    assert all(len(ev['frets']) == 1 for ev in small['easy']['lanes'])
+    assert all(max(ev['frets']) <= 3 for ev in out['medium']['lanes'])
+    assert any(len(ev['frets']) == 2 for ev in out['medium']['lanes'])
+    # An Expert chart written without chords stays without them at every level.
+    bare = {'grid': _grid(16), 'lanes_filtered': {'lanes': [dict(ev, frets=[1]) for ev in lanes]}}
+    for level in difficulty_guitar.run_guitar_reduction(None, bare, {}, _noop)['by_difficulty'].values():
+        assert level['lanes'] and all(len(ev['frets']) == 1 for ev in level['lanes'])
+    # Without a fullness reading the accent rule still applies, Easy included.
+    for ev in lanes:
+        del ev['chordness']
+    plain = difficulty_guitar.run_guitar_reduction(None, up, {}, _noop)['by_difficulty']
+    assert any(len(ev['frets']) == 2 for ev in plain['easy']['lanes'])
 
 
 def _expert_sixteenths(bars: int = 4) -> dict:
@@ -553,7 +708,7 @@ def test_guitar_reduction_caps_density_and_reholds_the_notes_it_keeps():
               'velocity': 0.7} for i, t in enumerate(ticks)]
     up = {'grid': _grid(30), 'lanes_filtered': {'lanes': lanes}}
     out = difficulty_guitar.run_guitar_reduction(None, up, {}, _noop)['by_difficulty']
-    caps = {'hard': (38, 84), 'medium': (24, 54), 'easy': (13, 30)}
+    caps = {'hard': (50, 114), 'medium': (24, 54), 'easy': (13, 30)}
     for diff, (burst, sustained) in caps.items():
         evs = out[diff]['lanes']
         times = [e['tick'] / RES * BEAT_S for e in evs]

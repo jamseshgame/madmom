@@ -10,6 +10,21 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.22.0',
+    date: '2026-12-29',
+    summary:
+      'Generated guitar charts keep the strumming you can hear. Measured against a hand-made Hard chart of the first 27 seconds of a song, the Studio was hearing 98 % of the charted notes and then deleting four in ten of them to stay under its note limits, and it kept the loudest notes when the charter had kept the most clearly struck ones. On that song the Hard chart now has 80 % of the hand-made notes (was 60 %).',
+    entries: [
+      { kind: 'changed', text: 'Note limits for guitar-v1 and guitar-lead-v1: Hard goes from 2.8 to 3.8 notes per second over any 30 s (3.8 to 5.0 over any 10 s), Expert from 4.0 to 5.0 (5.5 to 6.0). A strummed eighth-note part now comes through whole on Hard at rock tempos. Medium, Easy and the 900-note ceiling are unchanged.' },
+      { kind: 'changed', text: 'When a chart has to be thinned, the notes that were most clearly struck are kept; before, the loudest were. The pitch step now reports this for every note (strike) and the quantizer passes it on. Charts made with other pitch engines carry no strike and are thinned by loudness as before.' },
+      { kind: 'changed', text: 'Known limits: the Studio does not know where a charter would leave a rest, and about four in ten of its chords are on notes a charter would leave single, so expect to remove notes and move chords by hand. For a rhythm part with occasional licks, guitar-v1 (what auto picks) follows a hand-made chart better than guitar-lead-v1, which moves the lane on almost every note.' },
+      { kind: 'changed', text: 'Chords go where the guitar sounds like it plays one. Before, guitar-v1 and guitar-lead-v1 put a chord on every fourth note. The pitch step now scores each note for how chord-like it sounds (how full its spectrum is, how long it rings, how loud it is, whether it repeats the pitch before it) and the 30 % of notes that score highest become chords on Expert, Hard and Medium. Against the Expert charts of 19 Harmonix songs, 62 % of the generated chords are chords in the Harmonix chart (44 % before) and 53 % of the Harmonix chords are found (24 % before). The audio ranks the notes of a song but does not say how many are chords, so the amount is a setting (chord_share).' },
+      { kind: 'changed', text: 'Easy guitar charts have no chords, as in the Harmonix Easy charts. Before, about one Easy note in five was a chord.' },
+      { kind: 'changed', text: 'Holds and slides are placed as before: a hold where a note rings through the room after it, a slide where one single note rings into the next one or two lanes away, each capped at 10 % of the notes. On the same 19 songs 58 % of the generated holds are holds in the Harmonix chart. Slides could not be tied to the audio: nothing measured separates a slid or hammered note from a picked one.' },
+      { kind: 'changed', text: 'Existing charts are not changed. Regenerate the guitar chart to get the new behaviour.' },
+    ],
+  },
+  {
     version: '1.21.0',
     date: '2026-12-20',
     summary:

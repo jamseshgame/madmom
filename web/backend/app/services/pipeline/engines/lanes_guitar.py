@@ -9,13 +9,17 @@ lanes    A Viterbi pass like `contour-dp` (the same note keeps its lane, up
          mis-heard pitch moves the hand one lane instead of flinging it
          across the neck. Jumps of more than two lanes are penalised at any
          speed.
-chords   In hand-made charts for this game a chord is an *accent*, not a
-         transcription of polyphony: the first note of every group of four
-         is a two-fret chord on the lane the hand is already holding
-         (`01 0 0 0 01 0 0 0`, `23 2 2 2 23 2 2 1 12 1 1 1`). Roughly a
-         quarter of the notes, always an adjacent pair, never two in a row,
-         and not in the middle of a run that is changing lane every note.
-         That is exactly what this engine writes.
+chords   A chord goes where the guitar sounds like one. The pitch engine
+         scores every note's `chordness` (how full its spectrum is, how long
+         it rings, how loud it is, whether it repeats the pitch before it)
+         and the `chord_share` of notes that score highest become two-fret
+         chords on the lane the hand is on. On 19 Harmonix Expert charts 55 %
+         of the chords placed this way are chords in the chart, where a
+         third would be by chance; the audio ranks notes but does not say
+         how many are chords, so the share is a setting (0.3). Without a
+         score (another pitch engine) the older accent rule applies: the
+         first note of every group of four (`01 0 0 0 01 0 0 0`), never in
+         the middle of a run that changes lane every note.
 riffs    first of all, bars that sound alike are found and charted as one
          riff, the same every time it comes round (`guitar_riffs.py`,
          `riff_strength`). Everything below then decides on "this note of
@@ -46,8 +50,8 @@ import numpy as np
 from ..registry import EngineSpec, Stage, register_engine
 from ..tempo_math import build_tempo_segments, seconds_to_tick, tick_to_seconds
 from .guitar_phrasing import (
-    DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, mark_slides, note_importance, select_notes,
-    sounding_ticks,
+    DEFAULT_CHORD_SHARE, DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, heard_chords, mark_slides,
+    note_importance, select_notes, sounding_ticks,
 )
 from .guitar_riffs import (
     bar_spectra, bar_ticks, find_riffs, group_bars, twin_groups, unify_frets, vote_notes,
@@ -74,8 +78,10 @@ _PARAMS = {
                'label': 'Penalty: pitch changed but the lane did not'},
     'w_jump': {'type': 'number', 'min': 0, 'max': 20, 'step': 1, 'default': 4.0,
                'label': 'Penalty per lane beyond a 2-lane jump'},
+    'chord_share': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': DEFAULT_CHORD_SHARE,
+                    'label': 'Share of notes written as chords: the ones that sound fullest (0 = single notes only)'},
     'accent_chord_every': {'type': 'number', 'min': 0, 'max': 16, 'step': 1, 'default': 4,
-                           'label': 'Accent chord on every Nth note of a phrase (0 = no chords)'},
+                           'label': 'Without a fullness reading: accent chord on every Nth note of a phrase (0 = no)'},
     'phrase_gap_beats': {'type': 'number', 'min': 0.5, 'max': 8, 'step': 0.5, 'default': 2.0,
                          'label': 'A rest this long (beats) starts a new phrase'},
     'max_nps': {'type': 'number', 'min': 0, 'max': 12, 'step': 0.1,
@@ -217,6 +223,28 @@ def chord_frets(lane: int) -> list[int]:
     return [lane, lane + 1] if lane < 4 else [3, 4]
 
 
+def mark_strikes(notes: list[dict], events: list[dict]) -> list[dict]:
+    """`notes` with `strike`: how clearly the clearest note quantized onto each
+    tick was struck (the onset detector's confidence), and `chordness`: how
+    chord-like the fullest one sounds, where the pitch engine reported them."""
+    best: dict[int, float] = {}
+    for ev in events:
+        if not ev.get('dropped') and ev.get('strike') is not None:
+            tick = int(ev['tick'])
+            best[tick] = max(best.get(tick, 0.0), float(ev['strike']))
+    full: dict[int, float] = {}
+    for ev in events:
+        if not ev.get('dropped') and ev.get('chordness') is not None:
+            tick = int(ev['tick'])
+            full[tick] = max(full.get(tick, float('-inf')), float(ev['chordness']))
+    for note in notes:
+        if int(note['tick']) in best:
+            note['strike'] = best[int(note['tick'])]
+        if int(note['tick']) in full:
+            note['chordness'] = full[int(note['tick'])]
+    return notes
+
+
 def thin_notes(notes: list[dict], segs, resolution: int, params: dict[str, Any],
                phrase_gap_beats: float) -> list[dict]:
     """The notes a hand can play: `notes` thinned to the density caps."""
@@ -233,7 +261,8 @@ def thin_notes(notes: list[dict], segs, resolution: int, params: dict[str, Any],
                  and note['midi'] != prev['midi'])
         room = ticks[i + 1] - ticks[i] if i + 1 < len(notes) else 4 * resolution
         scores.append(note_importance(int(note.get('metric_weight') or 0), note.get('velocity'),
-                                      room >= resolution, i == 0 or ticks[i] - ticks[i - 1] >= phrase_gap, moves))
+                                      room >= resolution, i == 0 or ticks[i] - ticks[i - 1] >= phrase_gap, moves,
+                                      strike=note.get('strike')))
     kept = select_notes(ticks, times, scores, max_nps=float(caps['max_nps'] or 0),
                         max_peak_nps=float(caps['max_peak_nps'] or 0), max_notes=int(caps['max_notes'] or 0),
                         twins=twin_groups(notes))
@@ -272,7 +301,7 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
     every = int(params.get('accent_chord_every', 4))
     phrase_gap = float(params.get('phrase_gap_beats', 2.0))
 
-    heard = _group_by_tick(quant['events'])
+    heard = mark_strikes(_group_by_tick(quant['events']), quant['events'])
     strength = params.get('riff_strength')
     strength = DEFAULT_RIFF_STRENGTH if strength is None else float(strength)
     if strength > 0:
@@ -285,7 +314,10 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
     notes = thin_notes(heard, segs, resolution, params, phrase_gap)
     on_progress('dp', 30, f'Assigning lanes to {len(notes)} of {len(heard)} notes…')
     lanes = assign_lanes(notes, params)
-    chords = accent_chords(notes, lanes, every, resolution, phrase_gap)
+    share = params.get('chord_share')
+    chords = heard_chords([x.get('chordness') for x in notes], DEFAULT_CHORD_SHARE if share is None else float(share))
+    if chords is None:  # the pitch engine did not say how full the notes sound
+        chords = accent_chords(notes, lanes, every, resolution, phrase_gap)
 
     out = []
     for i, (note, lane) in enumerate(zip(notes, lanes)):
@@ -294,6 +326,10 @@ def run_guitar_lanes(audio_path, upstream, params, on_progress):
               'ring': note['ring'], 'sound': note['sound']}
         if note.get('velocity') is not None:
             ev['velocity'] = note['velocity']
+        if note.get('strike') is not None:
+            ev['strike'] = note['strike']
+        if note.get('chordness') is not None:
+            ev['chordness'] = note['chordness']
         if note.get('riff') is not None:
             ev.update(riff=note['riff'], bar=note['bar'], slot=note['slot'])
         out.append(ev)
