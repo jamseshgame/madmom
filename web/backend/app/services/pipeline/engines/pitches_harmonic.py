@@ -28,7 +28,9 @@ pattern) are clicks with no pitch of their own; a charter keeps them on the
 lane the hand is already on. A note that dies within `ghost_max_ms` is
 flagged `ghost` and reports the pitch of the last real note.
 The engine also emits `duration_s` (how long the note rings, for sustains)
-and `velocity` (relative loudness, for difficulty reduction).
+`velocity` (relative loudness) and, after the `onset-cnn` detector, `strike`
+(its confidence that a note was struck there, which decides what survives
+thinning).
 
 librosa + scipy only.
 """
@@ -110,6 +112,50 @@ def root_pitch(mean_spec: np.ndarray, floor: float = 0.5) -> tuple[float, float]
         if sal[k] >= thr and sal[k] >= sal[k - 1] and sal[k] >= sal[k + 1]:
             return _MIDI_LOW + k / (_BPO / 12.0), float(min(1.0, sal[k] / top))
     return _MIDI_LOW + float(np.argmax(sal)) / (_BPO / 12.0), 1.0
+
+
+# Weights of fullness, ring, level and "the pitch moved", fitted on the Expert charts of 19 Harmonix songs.
+_CHORD_WEIGHTS = (1.0, 0.4, 0.3, -0.36)
+
+
+def chord_scores(cqt: np.ndarray, times: np.ndarray, levels: np.ndarray, durations: np.ndarray,
+                 midis: list[int | None]) -> list[float | None]:
+    """How much each note sounds like a strummed chord and not one string,
+    against the other notes of the same stem (0 = a typical note).
+
+    Fullness is the flatness of the semitone power spectrum just after the
+    strike: the overtones of several strings fill most of the spectrum, one
+    string leaves most of it empty. Chords also ring longer, sound louder and
+    repeat the pitch before them more often than the notes of a moving line.
+    Every term is a z-score within the stem, because distortion shifts all
+    of them from one recording to the next; the score ranks the notes of a
+    song and says nothing about how many of them are chords."""
+    n = len(times)
+    if n < 8:
+        return [None] * n
+    frame_s = _HOP / _SR
+    n_frames = cqt.shape[1]
+    per_semitone = _BPO // 12
+    full = np.full(n, np.nan)
+    for i, t in enumerate(times):
+        t_next = float(times[i + 1]) if i + 1 < n else float('inf')
+        a = min(n_frames - 1, int(round((t + 0.02) / frame_s)))
+        b = max(a + 2, min(n_frames, int(round(min(t_next - 0.010, t + 0.14) / frame_s))))
+        power = (cqt[:, a:b].astype(np.float64).mean(axis=1) ** 2).reshape(-1, per_semitone).sum(axis=1)
+        if power.sum() > 0:
+            full[i] = float(np.exp(np.mean(np.log(power + 1e-12))) / (power.mean() + 1e-12))
+    heard = np.isfinite(full)
+    if heard.sum() < 8:
+        return [None] * n
+    moved = np.array([float(i > 0 and midis[i] != midis[i - 1]) for i in range(n)])
+    level = np.log10(np.asarray(levels, dtype=np.float64) + 1e-9)
+    terms = (full, np.asarray(durations, dtype=np.float64), level, moved)
+    score = np.zeros(n)
+    for weight, values in zip(_CHORD_WEIGHTS, terms):
+        spread = float(values[heard].std())
+        if spread > 0:
+            score += weight * (values - float(values[heard].mean())) / spread
+    return [float(score[i]) if heard[i] else None for i in range(n)]
 
 
 def note_features(cqt: np.ndarray, times: np.ndarray, window_s: float,
@@ -293,6 +339,9 @@ def analyse_notes(y: np.ndarray, sr: int, times: np.ndarray, params: dict[str, A
             'cluster': cluster,
             'ghost': ghost,
         })
+    for entry, chordness in zip(out, chord_scores(cqt, times, levels, durations, [e['dominant_midi'] for e in out])):
+        if chordness is not None:
+            entry['chordness'] = chordness
     # Ghost notes before the first real note take the pitch that follows.
     nxt: tuple[int | None, float | None, int] | None = None
     for entry in reversed(out):
@@ -317,11 +366,20 @@ def run_harmonic_cluster(
     onsets = upstream.get('onsets')
     if onsets is None:
         raise ValueError('harmonic-cluster requires upstream onsets')
-    times = np.asarray(sorted(float(o['time_s']) for o in onsets['onsets']), dtype=np.float64)
+    struck = sorted(onsets['onsets'], key=lambda o: float(o['time_s']))
+    times = np.asarray([float(o['time_s']) for o in struck], dtype=np.float64)
     on_progress('load', 5, 'Loading audio…')
     y, sr = load_audio(audio_path, target_sr=_SR, mono=True)
     on_progress('analyse', 25, f'Clustering {len(times)} notes by sound…')
     per_onset = analyse_notes(y, sr, times, params)
+    if onsets.get('engine') == 'onset-cnn':  # a 0-1 activation; other detectors report other scales
+        duck = float(np.clip(float(params.get('rhythm_duck', 0.5)), 0.0, 1.0))
+        for entry, onset in zip(per_onset, struck):
+            conf = onset.get('confidence')
+            if conf is None or not np.isfinite(float(conf)):
+                continue
+            # A strum under the followed line is ducked like its loudness, so thinning drops it first.
+            entry['strike'] = float(np.clip(float(conf), 0.0, 1.0)) * (duck if entry.get('voice') == 'rhythm' else 1.0)
     n_clusters = len({p['cluster'] for p in per_onset})
     on_progress('done', 100, f'{len(per_onset)} notes in {n_clusters} clusters')
     return {'engine': 'harmonic-cluster', 'params': params, 'generated_at': _now(), 'per_onset': per_onset}

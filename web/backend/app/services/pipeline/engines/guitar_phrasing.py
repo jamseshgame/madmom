@@ -4,11 +4,15 @@ held, and which pairs are joined by a slide.
 
 density  A plastic-guitar chart is capped by the hand, not by the recording.
          Each level has a sustained cap (notes per second over any 30 s), a
-         burst cap (over any 10 s) and an absolute note count. The numbers
-         sit at or just under the medians of the charts the game ships
-         (Expert 3.8 notes/s, Hard 2.9, Medium 1.7, Easy 1.0), and no level
-         goes over 900 notes. Notes are admitted best first, so what is left
-         of a wall of strumming is its accents and its changes of pitch.
+         burst cap (over any 10 s) and an absolute note count. Medium and
+         Easy sit at the medians of the charts the game ships (1.7 and 1.0
+         notes/s). Hard and Expert are set to let a strummed eighth-note
+         part through at rock tempos (a hand-made Hard chart of such a part
+         runs 3.6 notes/s over 27 s, 4.2 over its busiest 10 s): Hard 3.8 /
+         5.0, Expert 5.0 / 6.0. No level goes over 900 notes. Notes are
+         admitted best first: on the beat, then the most clearly struck
+         (`strike`), so thinning a wall of strumming drops its faint
+         in-between strokes before its accents.
 holds    The charts in the game hold few notes: 3 % of a Hard chart at the
          median, 7 % at the upper quartile, 1.5 beats long. A note with a
          beat of room after it can be held until just before the next note
@@ -34,8 +38,8 @@ from typing import Any
 DENSITY_WINDOWS_S = (('max_peak_nps', 10.0), ('max_nps', 30.0))
 
 DEFAULT_DENSITY: dict[str, dict[str, Any]] = {
-    'expert': {'max_nps': 4.0, 'max_peak_nps': 5.5, 'max_notes': 900},
-    'hard': {'max_nps': 2.8, 'max_peak_nps': 3.8, 'max_notes': 900},
+    'expert': {'max_nps': 5.0, 'max_peak_nps': 6.0, 'max_notes': 900},
+    'hard': {'max_nps': 3.8, 'max_peak_nps': 5.0, 'max_notes': 900},
     'medium': {'max_nps': 1.8, 'max_peak_nps': 2.4, 'max_notes': 900},
     'easy': {'max_nps': 1.0, 'max_peak_nps': 1.3, 'max_notes': 900},
 }
@@ -53,10 +57,44 @@ DEFAULT_SLIDES: dict[str, float] = {
 }
 
 
-def note_importance(weight: int, velocity: float | None, held: bool, phrase_start: bool, moves: bool) -> float:
-    """Which notes survive thinning: the beat first, then loudness, then the
-    notes that change pitch (the line the ear follows), holds and phrase starts."""
-    return (10.0 * weight + 3.0 * (float(velocity) if velocity is not None else 0.5)
+DEFAULT_CHORD_SHARE = 0.3
+
+
+def has_chord_scores(scores: list[float | None]) -> bool:
+    """Whether a chart carries `chordness` on at least half its notes."""
+    return bool(scores) and 2 * sum(1 for s in scores if s is not None) >= len(scores)
+
+
+def heard_chords(scores: list[float | None], share: float, scored: bool | None = None) -> list[bool] | None:
+    """Which notes are chords, from how chord-like each one sounds
+    (`chordness`, from the pitch engine): the `share` that sound fullest.
+
+    The audio ranks the notes of a song but cannot say how many of them are
+    chords, so the share is a setting (Harmonix charts: about a third on
+    Expert, Hard and Medium, none on Easy). None when under half the notes
+    carry a score (another pitch engine): the caller keeps its own rule.
+    A reduced level passes `scored`, decided once on the whole chart, so the
+    few notes it keeps cannot flip it to the other rule."""
+    n = len(scores)
+    known = [i for i, s in enumerate(scores) if s is not None]
+    if not (has_chord_scores(scores) if scored is None else scored):
+        return None
+    flags = [False] * n
+    for i in sorted(known, key=lambda k: (-float(scores[k] or 0.0), k))[:int(round(max(0.0, share) * n))]:
+        flags[i] = True
+    return flags
+
+
+def note_importance(weight: int, velocity: float | None, held: bool, phrase_start: bool, moves: bool,
+                    strike: float | None = None) -> float:
+    """Which notes survive thinning: the beat first, then how clearly the note
+    was struck (`strike`, the onset detector's confidence, with loudness only
+    to split ties; loudness alone when the chart carries no `strike`), then
+    the notes that change pitch (the line the ear follows), holds and phrase
+    starts."""
+    loud = float(velocity) if velocity is not None else 0.5
+    clear = 3.0 * loud if strike is None else 3.0 * float(strike) + 0.5 * loud
+    return (10.0 * weight + clear
             + (4.0 if moves else 0.0) + (2.0 if held else 0.0) + (1.0 if phrase_start else 0.0))
 
 

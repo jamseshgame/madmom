@@ -17,8 +17,9 @@ so a syncopated note survives when nothing stronger is next to it. A
 millisecond floor does the same job at very fast tempos. Lanes are then
 folded onto the level's range by the monotone fold that collapses the
 fewest lane changes (up still means up; the same note is still the same
-lane), and accent chords are re-laid over the notes that are left so every
-level has the same "chord every Nth note" feel as Expert.
+lane), and chords are chosen again among the notes that are left: the
+`chord_share` of them that sound fullest (`chordness`; none on Easy), or,
+for charts without that reading, an accent chord on every Nth note.
 
 A riff that `guitar-lanes` charted once (events tagged `riff`) is reduced
 once: every repeat keeps the same notes, frets, holds and slides. A hold ends
@@ -33,16 +34,20 @@ from typing import Any
 from ..registry import EngineSpec, Stage, register_engine
 from ..tempo_math import build_tempo_segments, tick_to_seconds
 from .guitar_phrasing import (
-    DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, mark_slides, note_importance, select_notes,
+    DEFAULT_CHORD_SHARE, DEFAULT_DENSITY, DEFAULT_HOLDS, DEFAULT_SLIDES, apply_holds, has_chord_scores, heard_chords,
+    mark_slides,
+    note_importance, select_notes,
 )
 from .guitar_riffs import twin_groups, unify_frets
 from .lanes_guitar import accent_chords
 
 
 DEFAULT_LEVELS: dict[str, dict[str, Any]] = {
-    'hard': {'min_gap_beats': 0.5, 'min_gap_ms': 140, 'max_lane': 4, **DEFAULT_DENSITY['hard']},
-    'medium': {'min_gap_beats': 1.0, 'min_gap_ms': 280, 'max_lane': 3, **DEFAULT_DENSITY['medium']},
-    'easy': {'min_gap_beats': 2.0, 'min_gap_ms': 500, 'max_lane': 2, **DEFAULT_DENSITY['easy']},
+    'hard': {'min_gap_beats': 0.5, 'min_gap_ms': 140, 'max_lane': 4, 'chord_share': DEFAULT_CHORD_SHARE,
+             **DEFAULT_DENSITY['hard']},
+    'medium': {'min_gap_beats': 1.0, 'min_gap_ms': 280, 'max_lane': 3, 'chord_share': DEFAULT_CHORD_SHARE,
+               **DEFAULT_DENSITY['medium']},
+    'easy': {'min_gap_beats': 2.0, 'min_gap_ms': 500, 'max_lane': 2, 'chord_share': 0.0, **DEFAULT_DENSITY['easy']},
 }
 
 _PARAMS = {
@@ -50,7 +55,7 @@ _PARAMS = {
     'medium': {'type': 'enum', 'options': [], 'default': DEFAULT_LEVELS['medium'], 'label': 'Medium rules'},
     'easy': {'type': 'enum', 'options': [], 'default': DEFAULT_LEVELS['easy'], 'label': 'Easy rules'},
     'accent_chord_every': {'type': 'number', 'min': 0, 'max': 16, 'step': 1, 'default': 4,
-                           'label': 'Accent chord on every Nth kept note (0 = single notes only)'},
+                           'label': 'Without a fullness reading: accent chord on every Nth kept note (0 = as Expert)'},
     'phrase_gap_beats': {'type': 'number', 'min': 0.5, 'max': 8, 'step': 0.5, 'default': 2.0,
                          'label': 'A rest this long (beats) starts a new phrase'},
     'hold_share': {'type': 'number', 'min': 0, 'max': 1, 'step': 0.05, 'default': DEFAULT_HOLDS['hold_share'],
@@ -87,7 +92,8 @@ def metric_weight_fn(grid: dict, resolution: int):
 
 
 def importance(ev: dict, weight: int, phrase_start: bool, moves: bool = False) -> float:
-    return note_importance(weight, ev.get('velocity'), int(ev.get('sustain', 0)) > 0, phrase_start, moves)
+    return note_importance(weight, ev.get('velocity'), int(ev.get('sustain', 0)) > 0, phrase_start, moves,
+                           strike=ev.get('strike'))
 
 
 def select_spaced(ticks: list[int], times: list[float], scores: list[float],
@@ -148,7 +154,16 @@ def reduce_level(lanes: list[dict], level: dict[str, Any], grid: dict, segs, res
     max_lane = int(level.get('max_lane', 4))
     anchors = fold_lanes([min(7 if f == 7 else int(f) for f in events[i]['frets']) % 7 for i in kept], max_lane)
     notes = [{'tick': ticks[i], 'metric_weight': weight(ticks[i])} for i in kept]
-    if every > 0:
+    share = level.get('chord_share')
+    # A chart whose Expert has no chords (chord_share 0 there) gets none at any level.
+    share = DEFAULT_CHORD_SHARE if share is None else float(share)
+    if not any(len(ev['frets']) > 1 for ev in events):
+        share = 0.0
+    chords = heard_chords([events[i].get('chordness') for i in kept], share,
+                          scored=has_chord_scores([ev.get('chordness') for ev in events]))
+    if chords is not None:
+        pass  # the fullest-sounding notes that are left; Easy takes none
+    elif every > 0:
         # A phrase break has to be a real rest at this level's spacing, or
         # every Easy note would open a phrase of its own and become a chord.
         level_gap = max(phrase_gap_beats, 4.0 * float(level.get('min_gap_beats', 0)))
