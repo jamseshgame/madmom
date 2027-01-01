@@ -10,6 +10,14 @@ type Release = {
 
 const RELEASES: Release[] = [
   {
+    version: '1.22.1',
+    date: '2027-01-01',
+    summary: 'A new Studio version now shows up on the next page load; before, a browser could keep showing the old one for up to a day.',
+    entries: [
+      { kind: 'fixed', text: 'The Studio page is served with Cache-Control: no-cache, so the browser checks for a new version on every load and no hard refresh is needed after a deploy. Needs a one-time step on the server: bash /opt/madmom/web/nginx/no-cache-index.sh.' },
+    ],
+  },
+  {
     version: '1.22.0',
     date: '2026-12-29',
     summary:

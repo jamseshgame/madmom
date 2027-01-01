@@ -152,7 +152,8 @@ fi
 
 # ── restart ──────────────────────────────────────────────────────────────────
 # Restart when backend code or deps changed (frontend is static, served by
-# nginx — a pure frontend change needs no restart).
+# nginx — a pure frontend change needs no restart). nginx's own config is not
+# touched here: a change to web/nginx/ is applied by hand (see the scripts there).
 if [ "$service_changed" = 1 ]; then
     say "Install systemd unit"
     cp "$WEB_DIR/systemd/beatmap-backend.service" /etc/systemd/system/
